@@ -33,6 +33,7 @@ import {
   adminFetchAllAccountMetas,
   updateFeedback,
   deleteFeedback,
+  getActiveFirebaseConfig,
 } from '../services/firebase.js';
 import { THEME_PRESETS, SUBJECT_PALETTE } from '../data/themes.js';
 import { quotesData } from '../data/quotes.js';
@@ -538,7 +539,11 @@ export default function AdminPanel({
             <span className="quote-no tabular">총 가입자 {profiles?.length || 0}명</span>
           </div>
           <a
-            href="https://console.firebase.google.com/project/study-planner-5cf67/authentication/users"
+            href={
+              getActiveFirebaseConfig()?.projectId
+                ? `https://console.firebase.google.com/project/${getActiveFirebaseConfig().projectId}/authentication/users`
+                : 'https://console.firebase.google.com/'
+            }
             target="_blank"
             rel="noreferrer"
             className="tool-pill active"

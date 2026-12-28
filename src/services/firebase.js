@@ -65,15 +65,9 @@ export function getStoredFirebaseConfig() {
   }
 }
 
-const DEFAULT_FIREBASE_CONFIG = {
-  apiKey: 'AIzaSyDUncQiwaVTgwcSNksR2gvHHkGe9UV_4C0',
-  authDomain: 'study-planner-5cf67.firebaseapp.com',
-  projectId: 'study-planner-5cf67',
-  storageBucket: 'study-planner-5cf67.firebasestorage.app',
-  messagingSenderId: '334027768683',
-  appId: '1:334027768683:web:a1de16f7c69e97d5f2422e',
-  measurementId: 'G-DLYDN2SFC5',
-};
+// 배포용 서버 전용 Firebase 설정 (개인용 study-planner-5cf67와 완전히 분리)
+// 새 Firebase 프로젝트의 firebaseConfig를 받으면 여기에 연결합니다.
+const DEFAULT_FIREBASE_CONFIG = null;
 
 export function getActiveFirebaseConfig() {
   return getEnvFirebaseConfig() || getStoredFirebaseConfig() || DEFAULT_FIREBASE_CONFIG;
