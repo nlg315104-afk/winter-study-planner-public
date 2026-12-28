@@ -65,9 +65,15 @@ export function getStoredFirebaseConfig() {
   }
 }
 
-// 배포용 서버 전용 Firebase 설정 (개인용 study-planner-5cf67와 완전히 분리)
-// 새 Firebase 프로젝트의 firebaseConfig를 받으면 여기에 연결합니다.
-const DEFAULT_FIREBASE_CONFIG = null;
+// 배포용 서버 전용 Firebase 설정 (개인용 study-planner-5cf67와 완전히 분리됨)
+const DEFAULT_FIREBASE_CONFIG = {
+  apiKey: 'AIzaSyArO3dWzq6BhG8apzniuNuQgwG1poDrspQ',
+  authDomain: 'studygg-fdf21.firebaseapp.com',
+  projectId: 'studygg-fdf21',
+  storageBucket: 'studygg-fdf21.firebasestorage.app',
+  messagingSenderId: '827088022540',
+  appId: '1:827088022540:web:a2f42c138fa1da06f45229',
+};
 
 export function getActiveFirebaseConfig() {
   return getEnvFirebaseConfig() || getStoredFirebaseConfig() || DEFAULT_FIREBASE_CONFIG;
