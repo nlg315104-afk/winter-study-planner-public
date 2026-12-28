@@ -502,6 +502,22 @@ export function subscribeUserDmThreads(uid, onData, onError) {
   );
 }
 
+export function subscribeAllDmThreads(onData, onError) {
+  const services = getFirebaseServices();
+  if (!services) return () => {};
+  const q = query(collection(services.db, 'dmThreads'), orderBy('lastAt', 'desc'));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      onData(list);
+    },
+    (err) => {
+      if (onError) onError(err);
+    }
+  );
+}
+
 export function subscribeDmMessages(threadId, onData, onError) {
   const services = getFirebaseServices();
   if (!services || !threadId) return () => {};
@@ -549,24 +565,40 @@ export async function ensureDmThread(myUid, myHandle, targetUid, targetHandle) {
   return threadId;
 }
 
-export async function sendDmMessage(myUid, myHandle, targetUid, targetHandle, rawText) {
+export async function sendDmMessage(myUid, myHandle, targetUid, targetHandle, rawText, attachment = null) {
   const services = getFirebaseServices();
   if (!services || !myUid || !targetUid) throw new Error('로그인이 필요합니다.');
-  const text = String(rawText || '').trim().slice(0, 1000);
-  if (!text) return;
+  const trimmed = String(rawText || '').trim().slice(0, 1000);
+  if (!trimmed && !attachment) return;
+
+  const text = trimmed || `📎 ${attachment.name || '첨부파일'}`;
 
   const threadId = await ensureDmThread(myUid, myHandle, targetUid, targetHandle);
   if (!threadId) return;
 
   const now = Date.now();
   const msgCol = collection(services.db, 'dmThreads', threadId, 'messages');
-  await addDoc(msgCol, {
+  const payload = {
     senderUid: myUid,
     senderHandle: myHandle || '사용자',
     text,
     createdAt: now,
     serverCreatedAt: serverTimestamp(),
-  });
+  };
+  if (attachment && attachment.dataUrl) {
+    payload.attachment = {
+      name: String(attachment.name || '첨부파일').slice(0, 120),
+      mimeType: String(attachment.mimeType || 'application/octet-stream'),
+      size: Number(attachment.size) || 0,
+      kind: attachment.kind === 'image' ? 'image' : 'file',
+      dataUrl: attachment.dataUrl,
+    };
+  }
+  await addDoc(msgCol, payload);
+
+  const previewText = attachment
+    ? (trimmed ? `📎 ${trimmed}` : `📎 ${attachment.name || '파일'}`)
+    : text;
 
   const threadRef = doc(services.db, 'dmThreads', threadId);
   await setDoc(
@@ -576,7 +608,7 @@ export async function sendDmMessage(myUid, myHandle, targetUid, targetHandle, ra
         [myUid]: myHandle || '사용자',
         [targetUid]: targetHandle || '사용자',
       },
-      lastMessage: text.slice(0, 120),
+      lastMessage: previewText.slice(0, 120),
       lastSenderUid: myUid,
       lastAt: now,
       lastReadAt: {

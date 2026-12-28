@@ -20,6 +20,9 @@ import {
   Settings,
   MessageSquarePlus,
   KeyRound,
+  MessageCircle,
+  FileText,
+  Download,
 } from 'lucide-react';
 import {
   sendResetEmail,
@@ -34,7 +37,11 @@ import {
   updateFeedback,
   deleteFeedback,
   getActiveFirebaseConfig,
+  subscribeAllDmThreads,
+  subscribeDmMessages,
+  deleteDmMessage,
 } from '../services/firebase.js';
+import { isImageAttachment, formatBytes } from '../utils/fileAttachment.js';
 import { THEME_PRESETS, SUBJECT_PALETTE } from '../data/themes.js';
 import { quotesData } from '../data/quotes.js';
 import {
@@ -75,6 +82,11 @@ export default function AdminPanel({
   const [busy, setBusy] = useState(false);
   const [accountMetaMap, setAccountMetaMap] = useState({});
   const [replyDrafts, setReplyDrafts] = useState({});
+  const [allDmThreads, setAllDmThreads] = useState([]);
+  const [dmSearch, setDmSearch] = useState('');
+  const [selectedAdminThreadId, setSelectedAdminThreadId] = useState(null);
+  const [adminThreadMessages, setAdminThreadMessages] = useState([]);
+  const [adminDmError, setAdminDmError] = useState('');
 
   // User full editor state
   const [editingUid, setEditingUid] = useState(null);
@@ -135,6 +147,37 @@ export default function AdminPanel({
       active = false;
     };
   }, [subTab]);
+
+  useEffect(() => {
+    if (subTab !== 'dms') return undefined;
+    const unsub = subscribeAllDmThreads(
+      (list) => {
+        setAllDmThreads(list);
+        setAdminDmError('');
+      },
+      () => {
+        setAdminDmError('DM 목록을 불러오지 못했습니다. Firestore 규칙이 최신 버전인지 확인해 주세요.');
+      }
+    );
+    return () => unsub && unsub();
+  }, [subTab]);
+
+  useEffect(() => {
+    if (subTab !== 'dms' || !selectedAdminThreadId) {
+      setAdminThreadMessages([]);
+      return undefined;
+    }
+    const unsub = subscribeDmMessages(
+      selectedAdminThreadId,
+      (list) => {
+        setAdminThreadMessages(list);
+      },
+      () => {
+        setAdminDmError('대화 내용을 불러오지 못했습니다.');
+      }
+    );
+    return () => unsub && unsub();
+  }, [subTab, selectedAdminThreadId]);
 
   const showMsg = (type, text) => {
     setToast({ type, text });
@@ -572,6 +615,14 @@ export default function AdminPanel({
           </button>
           <button
             type="button"
+            className={`modal-tab ${subTab === 'dms' ? 'active' : ''}`}
+            onClick={() => setSubTab('dms')}
+          >
+            <MessageCircle size={13} style={{ verticalAlign: '-2px', marginRight: 4 }} />
+            DM 열람
+          </button>
+          <button
+            type="button"
             className={`modal-tab ${subTab === 'users' ? 'active' : ''}`}
             onClick={() => setSubTab('users')}
           >
@@ -793,6 +844,193 @@ export default function AdminPanel({
               })}
             </div>
           )}
+        </section>
+      )}
+
+      {/* TAB: Admin DM Viewer (Read-only + Delete inappropriate message) */}
+      {subTab === 'dms' && (
+        <section className="card">
+          <div className="card-header">
+            <span className="section-label">사용자 간 DM 열람 ({allDmThreads.length}개 대화방)</span>
+            <div className="ranking-search-wrap" style={{ maxWidth: 260, minWidth: 160 }}>
+              <Search size={14} style={{ color: 'var(--text-muted)' }} />
+              <input
+                type="text"
+                className="ranking-search-input"
+                value={dmSearch}
+                onChange={(e) => setDmSearch(e.target.value)}
+                placeholder="참여자 / 내용 검색"
+              />
+            </div>
+          </div>
+
+          {adminDmError && (
+            <div className="alert-box error" style={{ marginBottom: 12 }}>
+              <AlertCircle size={14} style={{ display: 'inline', verticalAlign: '-2px', marginRight: 6 }} />
+              {adminDmError}
+            </div>
+          )}
+
+          <div className={`dm-layout ${selectedAdminThreadId ? 'has-active' : ''}`}>
+            <aside className="dm-sidebar">
+              <div className="dm-thread-list">
+                {allDmThreads
+                  .filter((t) => {
+                    const q = dmSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    const names = Object.values(t.participantHandles || {}).join(' ').toLowerCase();
+                    return names.includes(q) || String(t.lastMessage || '').toLowerCase().includes(q);
+                  })
+                  .map((t) => {
+                    const uids = t.participants || [];
+                    const nameA = t.participantHandles?.[uids[0]] || '사용자1';
+                    const nameB = t.participantHandles?.[uids[1]] || '사용자2';
+                    const isSelected = selectedAdminThreadId === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        className={`dm-thread-item ${isSelected ? 'active' : ''}`}
+                        onClick={() => setSelectedAdminThreadId(t.id)}
+                      >
+                        <span className="ranking-avatar dm-avatar" style={{ fontSize: 12 }}>
+                          DM
+                        </span>
+                        <span className="dm-thread-body">
+                          <span className="dm-thread-top">
+                            <strong className="dm-thread-name">{nameA} ↔ {nameB}</strong>
+                            <span className="dm-thread-time">
+                              {t.lastAt ? new Date(t.lastAt).toLocaleDateString('ko-KR', { month: 'numeric', day: 'numeric' }) : ''}
+                            </span>
+                          </span>
+                          <span className="dm-thread-preview">
+                            {t.lastMessage || '대화 없음'}
+                          </span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                {allDmThreads.length === 0 && (
+                  <div className="empty-hint" style={{ padding: 18 }}>
+                    아직 생성된 DM 대화방이 없습니다.
+                  </div>
+                )}
+              </div>
+            </aside>
+
+            <div className="dm-chat-area">
+              {!selectedAdminThreadId ? (
+                <div className="dm-empty-chat">
+                  <MessageCircle size={28} style={{ color: 'var(--text-muted)', opacity: 0.6 }} />
+                  <p className="section-sub" style={{ margin: '8px 0 0' }}>
+                    왼쪽에서 대화방을 선택하면 전체 메시지 및 첨부 파일을 열람할 수 있습니다.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {(() => {
+                    const t = allDmThreads.find((x) => x.id === selectedAdminThreadId);
+                    const uids = t?.participants || [];
+                    const nameA = t?.participantHandles?.[uids[0]] || '사용자1';
+                    const nameB = t?.participantHandles?.[uids[1]] || '사용자2';
+                    return (
+                      <div className="dm-chat-header">
+                        <button
+                          type="button"
+                          className="icon-btn dm-back-btn"
+                          onClick={() => setSelectedAdminThreadId(null)}
+                          aria-label="대화방 목록으로"
+                        >
+                          <ArrowLeft size={16} />
+                        </button>
+                        <div style={{ minWidth: 0 }}>
+                          <strong style={{ fontSize: 14.5, display: 'block', lineHeight: 1.2 }}>
+                            {nameA} ↔ {nameB}
+                          </strong>
+                          <span className="section-sub" style={{ fontSize: 11.5 }}>
+                            관리자 열람 전용 (메시지 {adminThreadMessages.length}개)
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  <div className="dm-messages">
+                    {adminThreadMessages.length === 0 ? (
+                      <div className="empty-hint" style={{ margin: 'auto' }}>
+                        메시지가 없습니다.
+                      </div>
+                    ) : (
+                      adminThreadMessages.map((m) => (
+                        <div key={m.id} className="dm-msg-row theirs">
+                          <div className="dm-msg-meta-wrap" style={{ maxWidth: '88%' }}>
+                            <span className="section-sub" style={{ fontSize: 11, fontWeight: 700, padding: '0 4px' }}>
+                              {m.senderHandle || '사용자'}
+                              {accountMetaMap[m.senderUid]?.loginId
+                                ? ` (ID: ${accountMetaMap[m.senderUid].loginId})`
+                                : ''}
+                            </span>
+                            <div className={`dm-bubble ${m.attachment ? 'has-attachment' : ''}`}>
+                              {m.attachment && isImageAttachment(m.attachment) && (
+                                <a
+                                  href={m.attachment.dataUrl}
+                                  download={m.attachment.name || 'image.jpg'}
+                                  title="클릭하여 이미지 저장"
+                                >
+                                  <img
+                                    src={m.attachment.dataUrl}
+                                    alt={m.attachment.name || '첨부 이미지'}
+                                    className="dm-attached-img"
+                                  />
+                                </a>
+                              )}
+                              {m.attachment && !isImageAttachment(m.attachment) && (
+                                <a
+                                  href={m.attachment.dataUrl}
+                                  download={m.attachment.name || 'attachment'}
+                                  className="dm-file-card"
+                                >
+                                  <FileText size={16} style={{ flexShrink: 0 }} />
+                                  <span className="dm-file-info">
+                                    <span className="dm-file-name">{m.attachment.name || '첨부파일'}</span>
+                                    <span className="dm-file-size">{formatBytes(m.attachment.size)}</span>
+                                  </span>
+                                  <Download size={14} style={{ flexShrink: 0 }} />
+                                </a>
+                              )}
+                              {(!m.attachment || m.text !== `📎 ${m.attachment.name || '첨부파일'}`) && (
+                                <div>{m.text}</div>
+                              )}
+                            </div>
+                            <span className="dm-msg-time">
+                              {m.createdAt ? new Date(m.createdAt).toLocaleString('ko-KR') : ''}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="dm-msg-del"
+                            onClick={async () => {
+                              if (!window.confirm('이 메시지를 삭제할까요?')) return;
+                              try {
+                                await deleteDmMessage(selectedAdminThreadId, m.id);
+                                showMsg('info', '메시지를 삭제했습니다.');
+                              } catch (err) {
+                                showMsg('error', err?.message || '삭제 실패');
+                              }
+                            }}
+                            title="부적절한 메시지 삭제"
+                            aria-label="메시지 삭제"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
         </section>
       )}
 

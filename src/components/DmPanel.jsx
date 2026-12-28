@@ -7,6 +7,10 @@ import {
   Trash2,
   UserCheck,
   AlertCircle,
+  Paperclip,
+  FileText,
+  Download,
+  X,
 } from 'lucide-react';
 import {
   getDmThreadId,
@@ -16,6 +20,11 @@ import {
   deleteDmMessage,
 } from '../services/firebase.js';
 import { getDisplayHandle } from '../utils/handle.js';
+import {
+  prepareDmAttachment,
+  isImageAttachment,
+  formatBytes,
+} from '../utils/fileAttachment.js';
 
 function formatMessageTime(ts) {
   if (!ts) return '';
@@ -46,9 +55,13 @@ export default function DmPanel({
   const [searchQuery, setSearchQuery] = useState('');
   const [messages, setMessages] = useState([]);
   const [draft, setDraft] = useState('');
+  const [pendingAttachment, setPendingAttachment] = useState(null);
+  const [preparingFile, setPreparingFile] = useState(false);
+  const [previewImage, setPreviewImage] = useState(null);
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const messagesEndRef = useRef(null);
+  const fileInputRef = useRef(null);
 
   useEffect(() => {
     if (initialTargetUid) {
@@ -122,10 +135,26 @@ export default function DmPanel({
       .slice(0, 12);
   }, [profiles, currentUid, searchQuery]);
 
+  const handleFileChange = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setPreparingFile(true);
+    setErrorMsg('');
+    try {
+      const prepared = await prepareDmAttachment(file);
+      setPendingAttachment(prepared);
+    } catch (err) {
+      setErrorMsg(err?.message || '파일을 첨부하지 못했습니다.');
+    } finally {
+      setPreparingFile(false);
+    }
+  };
+
   const handleSend = async (e) => {
     if (e) e.preventDefault();
     const text = draft.trim();
-    if (!text || !selectedTargetUid || !currentUid || sending) return;
+    if ((!text && !pendingAttachment) || !selectedTargetUid || !currentUid || sending || preparingFile) return;
     setSending(true);
     setErrorMsg('');
     try {
@@ -134,9 +163,11 @@ export default function DmPanel({
         currentHandle || '사용자',
         selectedTargetUid,
         selectedTargetHandle,
-        text
+        text,
+        pendingAttachment
       );
       setDraft('');
+      setPendingAttachment(null);
     } catch (err) {
       setErrorMsg(
         err?.message || '전송에 실패했습니다. Firebase 규칙(dmThreads)을 확인해 주세요.'
@@ -341,7 +372,39 @@ export default function DmPanel({
                           </button>
                         )}
                         <div className="dm-msg-meta-wrap">
-                          <div className="dm-bubble">{m.text}</div>
+                          <div className={`dm-bubble ${m.attachment ? 'has-attachment' : ''}`}>
+                            {m.attachment && isImageAttachment(m.attachment) && (
+                              <button
+                                type="button"
+                                className="dm-img-btn"
+                                onClick={() => setPreviewImage(m.attachment)}
+                                title="이미지 크게 보기"
+                              >
+                                <img
+                                  src={m.attachment.dataUrl}
+                                  alt={m.attachment.name || '첨부 이미지'}
+                                  className="dm-attached-img"
+                                />
+                              </button>
+                            )}
+                            {m.attachment && !isImageAttachment(m.attachment) && (
+                              <a
+                                href={m.attachment.dataUrl}
+                                download={m.attachment.name || 'attachment'}
+                                className={`dm-file-card ${isMine ? 'mine' : ''}`}
+                              >
+                                <FileText size={18} style={{ flexShrink: 0 }} />
+                                <span className="dm-file-info">
+                                  <span className="dm-file-name">{m.attachment.name || '첨부파일'}</span>
+                                  <span className="dm-file-size">{formatBytes(m.attachment.size)}</span>
+                                </span>
+                                <Download size={15} style={{ flexShrink: 0 }} />
+                              </a>
+                            )}
+                            {(!m.attachment || m.text !== `📎 ${m.attachment.name || '첨부파일'}`) && (
+                              <div>{m.text}</div>
+                            )}
+                          </div>
                           <span className="dm-msg-time">{formatMessageTime(m.createdAt)}</span>
                         </div>
                       </div>
@@ -351,7 +414,56 @@ export default function DmPanel({
                 <div ref={messagesEndRef} />
               </div>
 
+              {(pendingAttachment || preparingFile) && (
+                <div className="dm-pending-bar">
+                  {preparingFile ? (
+                    <span className="section-sub">파일 준비 중 (이미지는 자동 압축)...</span>
+                  ) : pendingAttachment ? (
+                    <div className="dm-pending-chip">
+                      {isImageAttachment(pendingAttachment) ? (
+                        <img
+                          src={pendingAttachment.dataUrl}
+                          alt={pendingAttachment.name}
+                          className="dm-pending-thumb"
+                        />
+                      ) : (
+                        <FileText size={16} style={{ flexShrink: 0, color: 'var(--accent-text)' }} />
+                      )}
+                      <span className="dm-pending-name">{pendingAttachment.name}</span>
+                      <span className="section-sub" style={{ fontSize: 11, flexShrink: 0 }}>
+                        {formatBytes(pendingAttachment.size)}
+                      </span>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        style={{ padding: 2 }}
+                        onClick={() => setPendingAttachment(null)}
+                        aria-label="첨부 취소"
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              )}
+
               <form className="dm-compose" onSubmit={handleSend}>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  style={{ display: 'none' }}
+                  onChange={handleFileChange}
+                />
+                <button
+                  type="button"
+                  className="icon-btn dm-attach-btn"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={preparingFile || sending}
+                  title="사진·파일 첨부 (일반 파일 500KB 이하 / 사진 자동 압축)"
+                  aria-label="파일 첨부"
+                >
+                  <Paperclip size={17} />
+                </button>
                 <textarea
                   className="text-input dm-textarea"
                   rows={1}
@@ -369,7 +481,7 @@ export default function DmPanel({
                 <button
                   type="submit"
                   className="btn-primary dm-send-btn"
-                  disabled={sending || !draft.trim()}
+                  disabled={sending || preparingFile || (!draft.trim() && !pendingAttachment)}
                   aria-label="전송"
                 >
                   <Send size={15} />
@@ -379,6 +491,37 @@ export default function DmPanel({
           )}
         </div>
       </div>
+
+      {previewImage && (
+        <div className="modal-backdrop" onClick={() => setPreviewImage(null)}>
+          <div className="dm-lightbox" onClick={(e) => e.stopPropagation()}>
+            <div className="dm-lightbox-bar">
+              <span style={{ fontSize: 13, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {previewImage.name || '이미지 미리보기'}
+              </span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <a
+                  href={previewImage.dataUrl}
+                  download={previewImage.name || 'image.jpg'}
+                  className="tool-pill active"
+                  style={{ textDecoration: 'none' }}
+                >
+                  <Download size={13} />
+                  저장
+                </a>
+                <button type="button" className="icon-btn" onClick={() => setPreviewImage(null)} aria-label="닫기">
+                  <X size={18} />
+                </button>
+              </div>
+            </div>
+            <img
+              src={previewImage.dataUrl}
+              alt={previewImage.name || '이미지'}
+              className="dm-lightbox-img"
+            />
+          </div>
+        </div>
+      )}
     </section>
   );
 }
