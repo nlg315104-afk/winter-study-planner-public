@@ -980,6 +980,33 @@ export async function deleteSharedFile(code) {
   await deleteDoc(metaRef);
 }
 
+export function subscribeAllSharedFiles(onData, onError) {
+  const services = getFirebaseServices();
+  if (!services) return () => {};
+  const q = query(collection(services.db, 'sharedFiles'), orderBy('createdAt', 'desc'));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ code: d.id, ...d.data() }));
+      onData(list);
+    },
+    (err) => {
+      if (onError) onError(err);
+    }
+  );
+}
+
+export async function adminDeleteDmThread(threadId) {
+  const services = getFirebaseServices();
+  if (!services || !threadId) return;
+  const msgsRef = collection(services.db, 'dmThreads', threadId, 'messages');
+  const snap = await getDocs(msgsRef).catch(() => null);
+  if (snap) {
+    await Promise.all(snap.docs.map((d) => deleteDoc(d.ref).catch(() => {})));
+  }
+  await deleteDoc(doc(services.db, 'dmThreads', threadId));
+}
+
 export function translateFirebaseAuthError(err) {
   const code = err?.code || '';
   switch (code) {

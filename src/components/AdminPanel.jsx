@@ -23,6 +23,9 @@ import {
   MessageCircle,
   FileText,
   Download,
+  FolderOpen,
+  Ban,
+  CheckCircle2,
 } from 'lucide-react';
 import {
   sendResetEmail,
@@ -40,7 +43,12 @@ import {
   subscribeAllDmThreads,
   subscribeDmMessages,
   deleteDmMessage,
+  adminDeleteDmThread,
+  subscribeAllSharedFiles,
+  deleteSharedFile,
+  getActiveFirebaseConfig,
 } from '../services/firebase.js';
+import { getR2FileUrl } from '../config/storage.js';
 import { isImageAttachment, formatBytes } from '../utils/fileAttachment.js';
 import { THEME_PRESETS, SUBJECT_PALETTE } from '../data/themes.js';
 import { quotesData } from '../data/quotes.js';
@@ -87,6 +95,9 @@ export default function AdminPanel({
   const [selectedAdminThreadId, setSelectedAdminThreadId] = useState(null);
   const [adminThreadMessages, setAdminThreadMessages] = useState([]);
   const [adminDmError, setAdminDmError] = useState('');
+  const [allSharedFiles, setAllSharedFiles] = useState([]);
+  const [fileSearch, setFileSearch] = useState('');
+  const [adminFileError, setAdminFileError] = useState('');
 
   // User full editor state
   const [editingUid, setEditingUid] = useState(null);
@@ -149,7 +160,6 @@ export default function AdminPanel({
   }, [subTab]);
 
   useEffect(() => {
-    if (subTab !== 'dms') return undefined;
     const unsub = subscribeAllDmThreads(
       (list) => {
         setAllDmThreads(list);
@@ -160,7 +170,20 @@ export default function AdminPanel({
       }
     );
     return () => unsub && unsub();
-  }, [subTab]);
+  }, []);
+
+  useEffect(() => {
+    const unsub = subscribeAllSharedFiles(
+      (list) => {
+        setAllSharedFiles(list);
+        setAdminFileError('');
+      },
+      () => {
+        setAdminFileError('공유 파일 목록을 불러오지 못했습니다. Firestore 규칙이 최신 버전인지 확인해 주세요.');
+      }
+    );
+    return () => unsub && unsub();
+  }, []);
 
   useEffect(() => {
     if (subTab !== 'dms' || !selectedAdminThreadId) {
@@ -178,6 +201,59 @@ export default function AdminPanel({
     );
     return () => unsub && unsub();
   }, [subTab, selectedAdminThreadId]);
+
+  const bannedSet = useMemo(
+    () => new Set(Array.isArray(appConfig?.bannedUids) ? appConfig.bannedUids : []),
+    [appConfig?.bannedUids]
+  );
+
+  const handleToggleBan = async (targetUid, label) => {
+    if (!targetUid) return;
+    const isBanned = bannedSet.has(targetUid);
+    const msg = isBanned
+      ? `[${label}] 사용자의 이용 차단을 해제할까요?`
+      : `[${label}] 사용자의 사이트 이용을 차단할까요?`;
+    if (!window.confirm(msg)) return;
+    try {
+      const next = new Set(bannedSet);
+      if (isBanned) next.delete(targetUid);
+      else next.add(targetUid);
+      await saveAppConfig({ bannedUids: Array.from(next) });
+      await adminUpdatePublicProfile(targetUid, { banned: !isBanned }).catch(() => {});
+      showMsg('success', isBanned ? `[${label}] 차단을 해제했습니다.` : `[${label}] 이용을 차단했습니다.`);
+    } catch (err) {
+      showMsg('error', err?.message || '차단 상태 변경 실패');
+    }
+  };
+
+  const handleExportAdminSummary = () => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      totalUsers: (profiles || []).length,
+      bannedCount: bannedSet.size,
+      users: (profiles || []).map((p) => ({
+        uid: p.uid,
+        publicHandle: getDisplayHandle(p),
+        loginId: accountMetaMap[p.uid]?.loginId || '',
+        todayMinutes: p.todayMinutes || 0,
+        totalMinutes: p.totalMinutes || 0,
+        streak: p.streak || 0,
+        banned: bannedSet.has(p.uid),
+      })),
+      sharedFilesCount: allSharedFiles.length,
+      dmThreadsCount: allDmThreads.length,
+      pendingResetRequests: (resetRequests || []).filter((r) => r.status !== 'done').length,
+      openFeedbacks: (feedbacks || []).filter((f) => f.status !== 'done').length,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `study-planner-admin-backup-${toDateKey()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showMsg('success', '관리자 전체 현황 백업 파일을 내려받았습니다.');
+  };
 
   const showMsg = (type, text) => {
     setToast({ type, text });
@@ -573,31 +649,65 @@ export default function AdminPanel({
 
   return (
     <div className="mega-container">
-      {/* Header */}
+      {/* Header & KPI Overview */}
       <section className="card" style={{ marginBottom: 14 }}>
-        <div className="card-header" style={{ marginBottom: 10 }}>
+        <div className="card-header" style={{ marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
           <div className="card-title-group" style={{ flexWrap: 'wrap' }}>
             <ShieldCheck size={18} style={{ color: 'var(--accent-text)' }} />
-            <span className="section-label">ADMIN · 관리자 전체 편집 센터</span>
-            <span className="quote-no tabular">총 가입자 {profiles?.length || 0}명</span>
+            <span className="section-label">ADMIN · 관리자 통합 제어 센터</span>
           </div>
-          <a
-            href={
-              getActiveFirebaseConfig()?.projectId
-                ? `https://console.firebase.google.com/project/${getActiveFirebaseConfig().projectId}/authentication/users`
-                : 'https://console.firebase.google.com/'
-            }
-            target="_blank"
-            rel="noreferrer"
-            className="tool-pill active"
-            style={{ textDecoration: 'none' }}
-          >
-            <ExternalLink size={12} />
-            Firebase 사용자 관리
-          </a>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <button type="button" className="tool-pill" onClick={handleExportAdminSummary}>
+              <Download size={12} />
+              현황 백업(JSON)
+            </button>
+            <a
+              href={
+                getActiveFirebaseConfig()?.projectId
+                  ? `https://console.firebase.google.com/project/${getActiveFirebaseConfig().projectId}/authentication/users`
+                  : 'https://console.firebase.google.com/'
+              }
+              target="_blank"
+              rel="noreferrer"
+              className="tool-pill active"
+              style={{ textDecoration: 'none' }}
+            >
+              <ExternalLink size={12} />
+              Firebase 사용자 관리
+            </a>
+          </div>
         </div>
 
-        <div className="modal-tabs" style={{ marginBottom: 0 }}>
+        <div className="admin-kpi-grid">
+          <div className="admin-kpi-card">
+            <span className="admin-kpi-label">총 가입자</span>
+            <strong className="admin-kpi-value tabular">{profiles?.length || 0}명</strong>
+          </div>
+          <div className="admin-kpi-card">
+            <span className="admin-kpi-label">대기 요청</span>
+            <strong className="admin-kpi-value tabular">{pendingCount}건</strong>
+          </div>
+          <div className="admin-kpi-card">
+            <span className="admin-kpi-label">미처리 건의</span>
+            <strong className="admin-kpi-value tabular">{openFeedbackCount}건</strong>
+          </div>
+          <div className="admin-kpi-card">
+            <span className="admin-kpi-label">DM 대화방</span>
+            <strong className="admin-kpi-value tabular">{allDmThreads.length}개</strong>
+          </div>
+          <div className="admin-kpi-card">
+            <span className="admin-kpi-label">공유 파일</span>
+            <strong className="admin-kpi-value tabular">{allSharedFiles.length}개</strong>
+          </div>
+          <div className="admin-kpi-card">
+            <span className="admin-kpi-label">차단 계정</span>
+            <strong className="admin-kpi-value tabular" style={bannedSet.size > 0 ? { color: 'var(--danger)' } : undefined}>
+              {bannedSet.size}명
+            </strong>
+          </div>
+        </div>
+
+        <div className="modal-tabs" style={{ marginBottom: 0, flexWrap: 'wrap' }}>
           <button
             type="button"
             className={`modal-tab ${subTab === 'requests' ? 'active' : ''}`}
@@ -623,11 +733,19 @@ export default function AdminPanel({
           </button>
           <button
             type="button"
+            className={`modal-tab ${subTab === 'files' ? 'active' : ''}`}
+            onClick={() => setSubTab('files')}
+          >
+            <FolderOpen size={13} style={{ verticalAlign: '-2px', marginRight: 4 }} />
+            파일 관리 ({allSharedFiles.length})
+          </button>
+          <button
+            type="button"
             className={`modal-tab ${subTab === 'users' ? 'active' : ''}`}
             onClick={() => setSubTab('users')}
           >
             <Users size={13} style={{ verticalAlign: '-2px', marginRight: 4 }} />
-            사용자 편집
+            사용자 관리
           </button>
           <button
             type="button"
@@ -934,23 +1052,43 @@ export default function AdminPanel({
                     const nameA = t?.participantHandles?.[uids[0]] || '사용자1';
                     const nameB = t?.participantHandles?.[uids[1]] || '사용자2';
                     return (
-                      <div className="dm-chat-header">
+                      <div className="dm-chat-header" style={{ justifyContent: 'space-between' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                          <button
+                            type="button"
+                            className="icon-btn dm-back-btn"
+                            onClick={() => setSelectedAdminThreadId(null)}
+                            aria-label="대화방 목록으로"
+                          >
+                            <ArrowLeft size={16} />
+                          </button>
+                          <div style={{ minWidth: 0 }}>
+                            <strong style={{ fontSize: 14.5, display: 'block', lineHeight: 1.2 }}>
+                              {nameA} ↔ {nameB}
+                            </strong>
+                            <span className="section-sub" style={{ fontSize: 11.5 }}>
+                              관리자 열람 전용 (메시지 {adminThreadMessages.length}개)
+                            </span>
+                          </div>
+                        </div>
                         <button
                           type="button"
-                          className="icon-btn dm-back-btn"
-                          onClick={() => setSelectedAdminThreadId(null)}
-                          aria-label="대화방 목록으로"
+                          className="btn-danger"
+                          style={{ padding: '6px 10px', fontSize: 12 }}
+                          onClick={async () => {
+                            if (!window.confirm(`[${nameA} ↔ ${nameB}] 대화방 전체를 삭제할까요?`)) return;
+                            try {
+                              await adminDeleteDmThread(selectedAdminThreadId);
+                              setSelectedAdminThreadId(null);
+                              showMsg('info', 'DM 대화방 전체를 삭제했습니다.');
+                            } catch (err) {
+                              showMsg('error', err?.message || '대화방 삭제 실패');
+                            }
+                          }}
                         >
-                          <ArrowLeft size={16} />
+                          <Trash2 size={13} />
+                          방 삭제
                         </button>
-                        <div style={{ minWidth: 0 }}>
-                          <strong style={{ fontSize: 14.5, display: 'block', lineHeight: 1.2 }}>
-                            {nameA} ↔ {nameB}
-                          </strong>
-                          <span className="section-sub" style={{ fontSize: 11.5 }}>
-                            관리자 열람 전용 (메시지 {adminThreadMessages.length}개)
-                          </span>
-                        </div>
                       </div>
                     );
                   })()}
@@ -1034,7 +1172,114 @@ export default function AdminPanel({
         </section>
       )}
 
-      {/* TAB 2: Users Full Editor */}
+      {/* TAB: Shared Files Moderation */}
+      {subTab === 'files' && (
+        <section className="card">
+          <div className="card-header" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <span className="section-label">전체 공유 파일 관리 ({allSharedFiles.length}개)</span>
+            <div className="ranking-search-wrap" style={{ maxWidth: 260, minWidth: 160 }}>
+              <Search size={14} style={{ color: 'var(--text-muted)' }} />
+              <input
+                type="text"
+                className="ranking-search-input"
+                value={fileSearch}
+                onChange={(e) => setFileSearch(e.target.value)}
+                placeholder="고유번호 / 파일명 / 올린이"
+              />
+            </div>
+          </div>
+
+          {adminFileError && (
+            <div className="alert-box error" style={{ marginBottom: 12 }}>
+              <AlertCircle size={14} style={{ display: 'inline', verticalAlign: '-2px', marginRight: 6 }} />
+              {adminFileError}
+            </div>
+          )}
+
+          {allSharedFiles.length === 0 ? (
+            <div className="empty-hint">업로드된 공유 파일이 없습니다.</div>
+          ) : (
+            <div className="ranking-list">
+              {allSharedFiles
+                .filter((f) => {
+                  const q = fileSearch.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    String(f.code || '').includes(q) ||
+                    String(f.fileName || '').toLowerCase().includes(q) ||
+                    String(f.uploaderHandle || '').toLowerCase().includes(q)
+                  );
+                })
+                .map((f) => {
+                  const loginId = accountMetaMap[f.uploaderUid]?.loginId || '';
+                  const dlUrl =
+                    f.storage === 'r2'
+                      ? getR2FileUrl(f.code, { download: true, fileName: f.fileName, ns: f.r2Namespace || undefined })
+                      : '';
+                  return (
+                    <div key={f.code} className="mega-lecture-row">
+                      <span className="shared-code-badge tabular">#{f.code}</span>
+                      <div className="mega-lecture-main">
+                        <div className="mega-lecture-title-line">
+                          <strong style={{ fontSize: 13.5, wordBreak: 'break-word' }}>{f.fileName}</strong>
+                        </div>
+                        <div className="mega-lec-meta" style={{ flexWrap: 'wrap' }}>
+                          <span>{formatBytes(f.size)}</span>
+                          <span>·</span>
+                          <span>{f.uploaderHandle || '사용자'}{loginId ? ` (ID: ${loginId})` : ''}</span>
+                          <span>·</span>
+                          <span>{f.storage === 'r2' ? 'R2' : '기본'}</span>
+                          <span>·</span>
+                          <span>{f.createdAt ? new Date(f.createdAt).toLocaleDateString('ko-KR') : ''}</span>
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                        {dlUrl && (
+                          <a
+                            href={dlUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="tool-pill active"
+                            style={{ textDecoration: 'none' }}
+                          >
+                            <Download size={12} />
+                            받기
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          className="tool-pill"
+                          onClick={() => copyText(f.code, `fc-${f.code}`)}
+                        >
+                          {copiedId === `fc-${f.code}` ? <Check size={12} /> : <Copy size={12} />}
+                          번호
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={async () => {
+                            if (!window.confirm(`[#${f.code}] ${f.fileName} 파일을 완전히 삭제할까요?`)) return;
+                            try {
+                              await deleteSharedFile(f.code);
+                              showMsg('info', `[#${f.code}] 파일을 삭제했습니다.`);
+                            } catch (err) {
+                              showMsg('error', err?.message || '파일 삭제 실패');
+                            }
+                          }}
+                          title="파일 삭제"
+                        >
+                          <Trash2 size={13} style={{ color: 'var(--danger)' }} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* TAB 2: Users Management */}
       {subTab === 'users' && (
         <section className="card">
           <div className="card-header">
@@ -1059,14 +1304,22 @@ export default function AdminPanel({
                 const h = getDisplayHandle(p);
                 const meta = accountMetaMap[p.uid] || {};
                 const loginId = meta.loginId || '';
+                const isBanned = bannedSet.has(p.uid);
                 return (
-                  <div key={p.uid} className="mega-lecture-row">
+                  <div
+                    key={p.uid}
+                    className="mega-lecture-row"
+                    style={isBanned ? { borderColor: 'var(--danger)', background: 'var(--danger-soft)' } : undefined}
+                  >
                     <span className="ranking-avatar" style={{ width: 32, height: 32, fontSize: 14 }}>
                       {h.slice(0, 1).toUpperCase()}
                     </span>
                     <div className="mega-lecture-main">
-                      <div className="mega-lecture-title-line">
+                      <div className="mega-lecture-title-line" style={{ gap: 6, flexWrap: 'wrap' }}>
                         <strong style={{ fontSize: 13.5 }}>{h}</strong>
+                        {isBanned && (
+                          <span className="admin-ban-badge">차단됨</span>
+                        )}
                       </div>
                       <div className="mega-lec-meta" style={{ flexWrap: 'wrap' }}>
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, color: 'var(--accent-text)', fontWeight: 700 }}>
@@ -1083,6 +1336,16 @@ export default function AdminPanel({
                       <button type="button" className="tool-pill active" onClick={() => openUserEditor(p)}>
                         <Pencil size={12} />
                         편집
+                      </button>
+                      <button
+                        type="button"
+                        className="tool-pill"
+                        style={isBanned ? { color: 'var(--success)' } : { color: 'var(--danger)' }}
+                        onClick={() => handleToggleBan(p.uid, h)}
+                        title={isBanned ? '이용 차단 해제' : '계정 이용 차단'}
+                      >
+                        {isBanned ? <CheckCircle2 size={12} /> : <Ban size={12} />}
+                        {isBanned ? '해제' : '차단'}
                       </button>
                       {loginId && (
                         <button

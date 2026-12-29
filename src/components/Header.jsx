@@ -14,6 +14,7 @@ import {
   MessageSquarePlus,
 } from 'lucide-react';
 import { THEME_PRESETS } from '../data/themes.js';
+import BrandLogo from './BrandLogo.jsx';
 import {
   calculateDDay,
   formatMinutesHHMM,
@@ -82,6 +83,7 @@ export default function Header({
       <div className="container header-inner">
         <div className="header-top-row">
           <div className="brand-date-group">
+            <BrandLogo />
             <div className="date-nav" role="group" aria-label="날짜 선택">
               <button
                 type="button"
