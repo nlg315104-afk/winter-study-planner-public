@@ -28,6 +28,13 @@ import {
   runTransaction,
   serverTimestamp,
 } from 'firebase/firestore';
+import {
+  R2_WORKER_URL,
+  R2_NAMESPACE,
+  R2_MAX_BYTES,
+  isR2Configured,
+  getR2FileUrl,
+} from '../config/storage.js';
 
 const CONFIG_STORAGE_KEY = 'wsp_firebase_config_v1';
 const LOCAL_STATE_KEY = 'wsp_planner_state_v1';
@@ -740,19 +747,28 @@ export async function uploadSharedFile({ uploaderUid, uploaderHandle, file, onPr
   const services = getFirebaseServices();
   if (!services || !uploaderUid) throw new Error('로그인이 필요합니다.');
   if (!file) throw new Error('업로드할 파일을 선택해 주세요.');
-  if (file.size > SHARED_FILE_MAX_BYTES) {
-    throw new Error('무료 서버에서는 5MB 이하 파일만 업로드할 수 있습니다.');
-  }
 
-  const base64 = await readFileAsBase64(file);
-  const chunks = [];
-  for (let i = 0; i < base64.length; i += SHARED_CHUNK_CHARS) {
-    chunks.push(base64.slice(i, i + SHARED_CHUNK_CHARS));
+  const useR2 = isR2Configured();
+  const maxBytes = useR2 ? R2_MAX_BYTES : SHARED_FILE_MAX_BYTES;
+  if (file.size > maxBytes) {
+    throw new Error(
+      useR2
+        ? '최대 100MB 이하 파일만 업로드할 수 있습니다.'
+        : '무료 Firestore 기본 모드에서는 5MB 이하만 업로드할 수 있습니다. (Cloudflare R2 연결 시 최대 100MB 지원)'
+    );
   }
-  if (chunks.length === 0) chunks.push('');
 
   const fileName = String(file.name || '공유파일').slice(0, 120);
   const mimeType = String(file.type || (fileName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream'));
+
+  let chunks = [];
+  if (!useR2) {
+    const base64 = await readFileAsBase64(file);
+    for (let i = 0; i < base64.length; i += SHARED_CHUNK_CHARS) {
+      chunks.push(base64.slice(i, i + SHARED_CHUNK_CHARS));
+    }
+    if (chunks.length === 0) chunks.push('');
+  }
 
   // Atomically reserve a random 4-digit code guaranteed not to collide
   let assignedCode = null;
@@ -768,7 +784,9 @@ export async function uploadSharedFile({ uploaderUid, uploaderHandle, file, onPr
           fileName,
           mimeType,
           size: file.size,
-          chunkCount: chunks.length,
+          storage: useR2 ? 'r2' : 'firestore',
+          r2Namespace: useR2 ? R2_NAMESPACE : '',
+          chunkCount: useR2 ? 0 : chunks.length,
           uploaderUid,
           uploaderHandle: String(uploaderHandle || '사용자').slice(0, 30),
           status: 'uploading',
@@ -791,19 +809,46 @@ export async function uploadSharedFile({ uploaderUid, uploaderHandle, file, onPr
   }
 
   try {
-    for (let i = 0; i < chunks.length; i += 1) {
-      const chunkRef = doc(services.db, 'sharedFiles', assignedCode, 'chunks', String(i).padStart(4, '0'));
-      await setDoc(chunkRef, {
-        index: i,
-        data: chunks[i],
-      });
-      if (onProgress) onProgress(i + 1, chunks.length);
-    }
+    if (useR2) {
+      const base = R2_WORKER_URL.trim().replace(/\/+$/, '');
+      const uploadUrl = `${base}/files/${assignedCode}?ns=${encodeURIComponent(R2_NAMESPACE)}`;
+      if (onProgress) onProgress(0, 1);
 
-    await updateDoc(doc(services.db, 'sharedFiles', assignedCode), {
-      status: 'ready',
-      updatedAt: Date.now(),
-    });
+      const resp = await fetch(uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': mimeType,
+          'X-File-Name': encodeURIComponent(fileName),
+          'X-File-Type': mimeType,
+        },
+        body: file,
+      });
+
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData?.error || `Cloudflare R2 업로드 실패 (${resp.status})`);
+      }
+
+      if (onProgress) onProgress(1, 1);
+      await updateDoc(doc(services.db, 'sharedFiles', assignedCode), {
+        status: 'ready',
+        updatedAt: Date.now(),
+      });
+    } else {
+      for (let i = 0; i < chunks.length; i += 1) {
+        const chunkRef = doc(services.db, 'sharedFiles', assignedCode, 'chunks', String(i).padStart(4, '0'));
+        await setDoc(chunkRef, {
+          index: i,
+          data: chunks[i],
+        });
+        if (onProgress) onProgress(i + 1, chunks.length);
+      }
+
+      await updateDoc(doc(services.db, 'sharedFiles', assignedCode), {
+        status: 'ready',
+        updatedAt: Date.now(),
+      });
+    }
   } catch (err) {
     // Cleanup partial upload on failure
     await deleteSharedFile(assignedCode).catch(() => {});
@@ -815,7 +860,8 @@ export async function uploadSharedFile({ uploaderUid, uploaderHandle, file, onPr
     fileName,
     mimeType,
     size: file.size,
-    chunkCount: chunks.length,
+    storage: useR2 ? 'r2' : 'firestore',
+    chunkCount: useR2 ? 0 : chunks.length,
   };
 }
 
@@ -837,6 +883,31 @@ export async function fetchSharedFileByCode(rawCode) {
     throw new Error('아직 업로드가 진행 중인 파일입니다. 잠시 후 다시 시도해 주세요.');
   }
 
+  // Cloudflare R2 streaming mode (no base64/memory bloat!)
+  if (meta.storage === 'r2') {
+    const ns = meta.r2Namespace || R2_NAMESPACE;
+    const streamUrl = getR2FileUrl(code, { fileName: meta.fileName, ns });
+    const downloadUrl = getR2FileUrl(code, { download: true, fileName: meta.fileName, ns });
+    if (!streamUrl) {
+      throw new Error('Cloudflare R2 서버 주소가 설정되지 않았습니다.');
+    }
+    return {
+      code,
+      fileName: meta.fileName || '공유파일',
+      mimeType: meta.mimeType || 'application/octet-stream',
+      size: meta.size || 0,
+      uploaderHandle: meta.uploaderHandle || '사용자',
+      uploaderUid: meta.uploaderUid || '',
+      createdAt: meta.createdAt || 0,
+      storage: 'r2',
+      streamUrl,
+      downloadUrl,
+      blob: null,
+      dataUrl: streamUrl,
+    };
+  }
+
+  // Legacy / fallback Firestore chunked mode
   const chunksSnap = await getDocs(collection(services.db, 'sharedFiles', code, 'chunks'));
   const ordered = chunksSnap.docs
     .map((d) => d.data())
@@ -862,6 +933,7 @@ export async function fetchSharedFileByCode(rawCode) {
     uploaderHandle: meta.uploaderHandle || '사용자',
     uploaderUid: meta.uploaderUid || '',
     createdAt: meta.createdAt || 0,
+    storage: 'firestore',
     dataUrl,
     blob,
   };
@@ -888,12 +960,24 @@ export function subscribeMySharedFiles(uid, onData, onError) {
 export async function deleteSharedFile(code) {
   const services = getFirebaseServices();
   if (!services || !code) return;
-  const chunksRef = collection(services.db, 'sharedFiles', code, 'chunks');
-  const snap = await getDocs(chunksRef).catch(() => null);
-  if (snap) {
-    await Promise.all(snap.docs.map((d) => deleteDoc(d.ref).catch(() => {})));
+  const metaRef = doc(services.db, 'sharedFiles', code);
+  const metaSnap = await getDoc(metaRef).catch(() => null);
+  const meta = metaSnap?.exists() ? metaSnap.data() : null;
+
+  if (meta?.storage === 'r2' && isR2Configured()) {
+    const ns = meta.r2Namespace || R2_NAMESPACE;
+    const base = R2_WORKER_URL.trim().replace(/\/+$/, '');
+    await fetch(`${base}/files/${code}?ns=${encodeURIComponent(ns)}`, {
+      method: 'DELETE',
+    }).catch(() => {});
+  } else {
+    const chunksRef = collection(services.db, 'sharedFiles', code, 'chunks');
+    const snap = await getDocs(chunksRef).catch(() => null);
+    if (snap) {
+      await Promise.all(snap.docs.map((d) => deleteDoc(d.ref).catch(() => {})));
+    }
   }
-  await deleteDoc(doc(services.db, 'sharedFiles', code));
+  await deleteDoc(metaRef);
 }
 
 export function translateFirebaseAuthError(err) {

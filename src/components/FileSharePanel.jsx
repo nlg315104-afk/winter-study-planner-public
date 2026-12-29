@@ -21,6 +21,7 @@ import {
   subscribeMySharedFiles,
   deleteSharedFile,
 } from '../services/firebase.js';
+import { isR2Configured } from '../config/storage.js';
 import { formatBytes } from '../utils/fileAttachment.js';
 
 function isPdfFile(file) {
@@ -79,9 +80,17 @@ export default function FileSharePanel({
     return () => unsub && unsub();
   }, [isLoggedIn, currentUid]);
 
-  // Manage Blob URL lifecycle cleanly
+  // Manage Blob URL lifecycle cleanly (or use direct R2 stream URL)
   useEffect(() => {
-    if (!activeFile?.blob) {
+    if (!activeFile) {
+      setActiveBlobUrl('');
+      return undefined;
+    }
+    if (activeFile.storage === 'r2' && activeFile.streamUrl) {
+      setActiveBlobUrl(activeFile.streamUrl);
+      return undefined;
+    }
+    if (!activeFile.blob) {
       setActiveBlobUrl('');
       return undefined;
     }
@@ -154,7 +163,10 @@ export default function FileSharePanel({
 
   const handleDownload = (fileObj, blobUrl) => {
     if (!fileObj) return;
-    const href = blobUrl || fileObj.dataUrl;
+    const href =
+      fileObj.storage === 'r2' && fileObj.downloadUrl
+        ? fileObj.downloadUrl
+        : blobUrl || fileObj.dataUrl;
     if (!href) return;
     const a = document.createElement('a');
     a.href = href;
@@ -293,7 +305,7 @@ export default function FileSharePanel({
             </div>
           </div>
           <p className="section-sub" style={{ marginTop: 0, marginBottom: 12 }}>
-            PDF·이미지·문서를 올리면 <strong>중복 없는 랜덤 4자리 번호</strong>가 자동으로 발급됩니다. (최대 5MB)
+            PDF·이미지·문서를 올리면 <strong>중복 없는 랜덤 4자리 번호</strong>가 자동으로 발급됩니다. ({isR2Configured() ? '최대 100MB · Cloudflare R2' : '기본 5MB · R2 연결 시 최대 100MB'})
           </p>
 
           <input
@@ -315,7 +327,9 @@ export default function FileSharePanel({
                 : '여기를 눌러 파일 선택'}
             </strong>
             <span className="section-sub" style={{ fontSize: 12 }}>
-              PDF · 사진 · 한글/워드/텍스트 등 (최대 5MB · 무료 서버)
+              {isR2Configured()
+                ? 'PDF · 사진 · 한글/워드/텍스트 등 (최대 100MB · Cloudflare R2)'
+                : 'PDF · 사진 · 한글/워드/텍스트 등 (최대 5MB · R2 연결 대기 중)'}
             </span>
           </button>
 
