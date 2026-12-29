@@ -12,6 +12,7 @@ import {
   ShieldCheck,
   MessageCircle,
   FolderOpen,
+  Video,
 } from 'lucide-react';
 import Header from './components/Header.jsx';
 import CommentCard from './components/CommentCard.jsx';
@@ -21,6 +22,7 @@ import Timetable from './components/Timetable.jsx';
 import RankingPanel from './components/RankingPanel.jsx';
 import DmPanel from './components/DmPanel.jsx';
 import FileSharePanel from './components/FileSharePanel.jsx';
+import LiveCamPanel from './components/LiveCamPanel.jsx';
 import AdminPanel from './components/AdminPanel.jsx';
 import QuickStartModal from './components/QuickStartModal.jsx';
 import AuthModal from './components/AuthModal.jsx';
@@ -645,9 +647,10 @@ export default function App() {
   const showRanking = activeTab === 'ranking';
   const showDm = activeTab === 'dm';
   const showFiles = activeTab === 'files';
+  const showCam = activeTab === 'cam';
   const showAdmin = isAdmin && activeTab === 'admin';
-  const showLeftColumn = !showRanking && !showDm && !showFiles && !showAdmin && (!isMobile || activeTab === 'planner');
-  const showRightColumn = !showRanking && !showDm && !showFiles && !showAdmin && (!isMobile || activeTab === 'planner' || activeTab === 'timetable');
+  const showLeftColumn = !showRanking && !showDm && !showFiles && !showCam && !showAdmin && (!isMobile || activeTab === 'planner');
+  const showRightColumn = !showRanking && !showDm && !showFiles && !showCam && !showAdmin && (!isMobile || activeTab === 'planner' || activeTab === 'timetable');
   const timerActive = timerState.mode !== 'idle';
 
   const handleOpenDmWithUser = (targetUid) => {
@@ -687,7 +690,7 @@ export default function App() {
         <nav className="desktop-tabs" aria-label="화면 전환">
           <button
             type="button"
-            className={`tab-pill ${!showRanking && !showDm && !showFiles && !showAdmin ? 'active' : ''}`}
+            className={`tab-pill ${!showRanking && !showDm && !showFiles && !showCam && !showAdmin ? 'active' : ''}`}
             onClick={() => setActiveTab('planner')}
           >
             <LayoutGrid size={15} />
@@ -720,6 +723,14 @@ export default function App() {
             <FolderOpen size={15} />
             파일 공유 / PDF
           </button>
+          <button
+            type="button"
+            className={`tab-pill ${showCam ? 'active' : ''}`}
+            onClick={() => setActiveTab('cam')}
+          >
+            <Video size={15} />
+            라이브캠
+          </button>
           {isAdmin && (
             <button
               type="button"
@@ -743,6 +754,22 @@ export default function App() {
               feedbacks={feedbacks}
               permError={resetPermError}
               appConfig={appConfig}
+            />
+          </div>
+        ) : showCam ? (
+          <div style={{ marginTop: isMobile ? 14 : 0 }}>
+            <LiveCamPanel
+              totalMinutes={totalMinutes}
+              dailyGoalMinutes={state.settings?.dailyGoalMinutes || 600}
+              activeSubject={activeSubject}
+              subjects={state.subjects}
+              selectedSubjectId={selectedSubjectId}
+              onSelectSubject={setSelectedSubjectId}
+              timerState={timerState}
+              onStartTenMin={startTenMinTimer}
+              onStartStopwatch={startStopwatch}
+              onPauseResume={pauseResumeTimer}
+              onStopTimer={stopTimer}
             />
           </div>
         ) : showFiles ? (
@@ -903,14 +930,14 @@ export default function App() {
       <nav
         className="mobile-bottom-nav"
         aria-label="모바일 하단 메뉴"
-        style={{ gridTemplateColumns: isAdmin ? 'repeat(6, 1fr)' : 'repeat(5, 1fr)' }}
+        style={{ gridTemplateColumns: isAdmin ? 'repeat(7, 1fr)' : 'repeat(6, 1fr)' }}
       >
         <button
           type="button"
           className={`mobile-nav-btn ${activeTab === 'planner' ? 'active' : ''}`}
           onClick={() => setActiveTab('planner')}
         >
-          <BookOpen size={17} />
+          <BookOpen size={16} />
           플래너
         </button>
         <button
@@ -918,7 +945,7 @@ export default function App() {
           className={`mobile-nav-btn ${activeTab === 'timetable' ? 'active' : ''}`}
           onClick={() => setActiveTab('timetable')}
         >
-          <Clock size={17} />
+          <Clock size={16} />
           시간표
         </button>
         <button
@@ -926,7 +953,7 @@ export default function App() {
           className={`mobile-nav-btn ${activeTab === 'ranking' ? 'active' : ''}`}
           onClick={() => setActiveTab('ranking')}
         >
-          <Users size={17} />
+          <Users size={16} />
           순위
         </button>
         <button
@@ -935,7 +962,7 @@ export default function App() {
           onClick={() => setActiveTab('dm')}
           style={{ position: 'relative' }}
         >
-          <MessageCircle size={17} />
+          <MessageCircle size={16} />
           DM
           {unreadDmCount > 0 && (
             <span className="mobile-nav-dot" aria-label={`읽지 않은 메시지 ${unreadDmCount}개`} />
@@ -946,8 +973,16 @@ export default function App() {
           className={`mobile-nav-btn ${showFiles ? 'active' : ''}`}
           onClick={() => setActiveTab('files')}
         >
-          <FolderOpen size={17} />
+          <FolderOpen size={16} />
           파일
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-btn ${showCam ? 'active' : ''}`}
+          onClick={() => setActiveTab('cam')}
+        >
+          <Video size={16} />
+          캠
         </button>
         {isAdmin && (
           <button
@@ -956,7 +991,7 @@ export default function App() {
             onClick={() => setActiveTab('admin')}
             style={{ position: 'relative' }}
           >
-            <ShieldCheck size={17} />
+            <ShieldCheck size={16} />
             관리자
             {adminBadgeCount > 0 && (
               <span className="mobile-nav-dot" aria-label={`처리할 항목 ${adminBadgeCount}개`} />

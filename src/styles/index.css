@@ -2951,4 +2951,198 @@ select:focus-visible {
   text-align: center;
 }
 
+/* ---------- Live Cam Study Room ---------- */
+.livecam-wrap {
+  max-width: 960px;
+  margin: 0 auto;
+}
+
+.livecam-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  min-height: 280px;
+  max-height: 540px;
+  background: #14161c;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+}
+
+.livecam-stage.is-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  width: 100vw;
+  height: 100vh;
+  max-height: none;
+  aspect-ratio: auto;
+  border-radius: 0;
+  border: none;
+}
+
+.livecam-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.livecam-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  text-align: center;
+  color: #e6e8f0;
+}
+
+.livecam-placeholder .section-sub {
+  color: #a7aec0;
+}
+
+.livecam-placeholder-icon {
+  width: 60px;
+  height: 60px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--accent);
+}
+
+.livecam-hud {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 12px;
+}
+
+.livecam-hud-top,
+.livecam-hud-bottom {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.livecam-hud-top {
+  align-items: center;
+}
+
+.livecam-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(15, 17, 23, 0.62);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.livecam-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #8c93a5;
+}
+
+.livecam-dot.on {
+  background: #ff4d5e;
+  box-shadow: 0 0 8px rgba(255, 77, 94, 0.85);
+}
+
+.livecam-timer-card {
+  padding: 8px 14px;
+  border-radius: 14px;
+  background: rgba(15, 17, 23, 0.68);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #ffffff;
+}
+
+.livecam-timer-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.86);
+}
+
+.livecam-subject-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+}
+
+.livecam-timer-num {
+  font-size: 28px;
+  font-weight: 900;
+  line-height: 1.15;
+  letter-spacing: 0.02em;
+}
+
+.livecam-hud-btn {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 12px;
+  border-radius: 999px;
+  background: rgba(15, 17, 23, 0.72);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.livecam-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.livecam-timer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+@media (max-width: 767px) {
+  .livecam-stage {
+    aspect-ratio: 4 / 3;
+    min-height: 240px;
+  }
+
+  .livecam-timer-num {
+    font-size: 22px;
+  }
+
+  .mobile-nav-btn {
+    font-size: 10px;
+    padding: 6px 2px;
+    white-space: nowrap;
+  }
+}
+
+
 
