@@ -95,6 +95,34 @@ service cloud.firestore {
       }
     }
 
+    match /liveCams/{hostUid} {
+      allow read: if request.auth != null;
+      allow create, update, delete: if request.auth != null && (
+        request.auth.uid == hostUid || isAdmin()
+      );
+
+      match /viewers/{viewerUid} {
+        allow read: if request.auth != null && (
+          request.auth.uid == hostUid || request.auth.uid == viewerUid || isAdmin()
+        );
+        allow create, update, delete: if request.auth != null && (
+          request.auth.uid == hostUid || request.auth.uid == viewerUid || isAdmin()
+        );
+
+        match /offerCandidates/{candId} {
+          allow read, write: if request.auth != null && (
+            request.auth.uid == hostUid || request.auth.uid == viewerUid || isAdmin()
+          );
+        }
+
+        match /answerCandidates/{candId} {
+          allow read, write: if request.auth != null && (
+            request.auth.uid == hostUid || request.auth.uid == viewerUid || isAdmin()
+          );
+        }
+      }
+    }
+
     match /{document=**} {
       allow read, write: if false;
     }

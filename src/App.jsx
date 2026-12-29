@@ -759,6 +759,10 @@ export default function App() {
         ) : showCam ? (
           <div style={{ marginTop: isMobile ? 14 : 0 }}>
             <LiveCamPanel
+              currentUid={user?.uid || null}
+              currentHandle={state.settings?.publicHandle || userDisplayId || '사용자'}
+              isLoggedIn={Boolean(user)}
+              onOpenAuth={() => setAuthModalOpen(true)}
               totalMinutes={totalMinutes}
               dailyGoalMinutes={state.settings?.dailyGoalMinutes || 600}
               activeSubject={activeSubject}

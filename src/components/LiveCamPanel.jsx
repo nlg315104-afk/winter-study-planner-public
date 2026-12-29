@@ -13,8 +13,19 @@ import {
   Timer,
   ShieldCheck,
   AlertCircle,
+  Radio,
+  Eye,
+  Users,
+  X,
 } from 'lucide-react';
 import { formatMinutesHHMM, formatSecondsTimer } from '../utils/planner.js';
+import {
+  publishLiveCamPresence,
+  clearLiveCamPresence,
+  subscribeActiveLiveCams,
+  startHostWebRTC,
+  watchHostWebRTC,
+} from '../utils/liveCamSignaling.js';
 
 const FILTER_PRESETS = [
   { id: 'none', label: '기본', css: 'none' },
@@ -24,6 +35,10 @@ const FILTER_PRESETS = [
 ];
 
 export default function LiveCamPanel({
+  currentUid = null,
+  currentHandle = '사용자',
+  isLoggedIn = false,
+  onOpenAuth,
   totalMinutes = 0,
   dailyGoalMinutes = 600,
   activeSubject = null,
@@ -37,8 +52,11 @@ export default function LiveCamPanel({
   onStopTimer,
 }) {
   const videoRef = useRef(null);
-  const stageRef = useRef(null);
+  const remoteVideoRef = useRef(null);
   const streamRef = useRef(null);
+  const stopHostRef = useRef(null);
+  const stopWatchRef = useRef(null);
+  const heartbeatRef = useRef(null);
 
   const [camOn, setCamOn] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -50,7 +68,48 @@ export default function LiveCamPanel({
   const [pipActive, setPipActive] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
+  // Public broadcast state
+  const [broadcasting, setBroadcasting] = useState(false);
+  const [viewerCount, setViewerCount] = useState(0);
+  const [activeCams, setActiveCams] = useState([]);
+  const [camListError, setCamListError] = useState(false);
+
+  // Watching another user state
+  const [watchingHost, setWatchingHost] = useState(null); // { uid, publicHandle, subjectName, subjectColor, todayMinutes, mirrored }
+  const [watchStatus, setWatchStatus] = useState('idle'); // 'idle' | 'connecting' | 'connected' | 'disconnected' | 'ended' | 'error'
+  const [remoteFullscreen, setRemoteFullscreen] = useState(false);
+
+  const stopBroadcast = () => {
+    if (heartbeatRef.current) {
+      clearInterval(heartbeatRef.current);
+      heartbeatRef.current = null;
+    }
+    if (stopHostRef.current) {
+      stopHostRef.current();
+      stopHostRef.current = null;
+    }
+    setBroadcasting(false);
+    setViewerCount(0);
+    if (currentUid) {
+      clearLiveCamPresence(currentUid).catch(() => {});
+    }
+  };
+
+  const stopWatching = () => {
+    if (stopWatchRef.current) {
+      stopWatchRef.current();
+      stopWatchRef.current = null;
+    }
+    if (remoteVideoRef.current) {
+      remoteVideoRef.current.srcObject = null;
+    }
+    setWatchingHost(null);
+    setWatchStatus('idle');
+    setRemoteFullscreen(false);
+  };
+
   const stopCamera = () => {
+    stopBroadcast();
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
@@ -102,12 +161,118 @@ export default function LiveCamPanel({
     }
   };
 
-  // Always release camera cleanly when leaving tab/unmounting
+  const startBroadcast = async () => {
+    if (!isLoggedIn || !currentUid) {
+      setErrorMsg('다른 사용자에게 라이브캠을 공개하려면 먼저 로그인해 주세요.');
+      if (onOpenAuth) onOpenAuth();
+      return;
+    }
+    if (!streamRef.current) {
+      setErrorMsg('먼저 [카메라 켜기]로 내 카메라를 켜주세요.');
+      return;
+    }
+    setErrorMsg('');
+    try {
+      await publishLiveCamPresence(currentUid, {
+        publicHandle: currentHandle,
+        subjectName: activeSubject?.name || '공부 중',
+        subjectColor: activeSubject?.color || '#f29eb6',
+        todayMinutes: totalMinutes,
+        mirrored,
+      });
+
+      if (stopHostRef.current) stopHostRef.current();
+      stopHostRef.current = startHostWebRTC(currentUid, streamRef.current, (count) => {
+        setViewerCount(count);
+      });
+
+      if (heartbeatRef.current) clearInterval(heartbeatRef.current);
+      heartbeatRef.current = setInterval(() => {
+        publishLiveCamPresence(currentUid, {
+          publicHandle: currentHandle,
+          subjectName: activeSubject?.name || '공부 중',
+          subjectColor: activeSubject?.color || '#f29eb6',
+          todayMinutes: totalMinutes,
+          mirrored,
+        }).catch(() => {});
+      }, 30000);
+
+      setBroadcasting(true);
+    } catch (err) {
+      setErrorMsg(err?.message || '공개 방송을 시작하지 못했습니다. Firebase 규칙(liveCams)을 확인해 주세요.');
+      stopBroadcast();
+    }
+  };
+
+  // Update presence metadata when subject/minutes/mirror change while broadcasting
+  useEffect(() => {
+    if (!broadcasting || !currentUid) return;
+    publishLiveCamPresence(currentUid, {
+      publicHandle: currentHandle,
+      subjectName: activeSubject?.name || '공부 중',
+      subjectColor: activeSubject?.color || '#f29eb6',
+      todayMinutes: totalMinutes,
+      mirrored,
+    }).catch(() => {});
+  }, [broadcasting, currentUid, currentHandle, activeSubject?.name, activeSubject?.color, totalMinutes, mirrored]);
+
+  // Subscribe to list of active public live cams
+  useEffect(() => {
+    if (!isLoggedIn) {
+      setActiveCams([]);
+      setCamListError(false);
+      return undefined;
+    }
+    const unsub = subscribeActiveLiveCams(
+      (list) => {
+        setActiveCams(list);
+        setCamListError(false);
+      },
+      () => {
+        setCamListError(true);
+      }
+    );
+    return () => unsub && unsub();
+  }, [isLoggedIn]);
+
+  // Watch another user's live cam
+  const handleWatchCam = async (host) => {
+    if (!isLoggedIn || !currentUid) {
+      if (onOpenAuth) onOpenAuth();
+      return;
+    }
+    if (!host?.uid || host.uid === currentUid) return;
+    stopWatching();
+    setWatchingHost(host);
+    setWatchStatus('connecting');
+    try {
+      const cleanup = await watchHostWebRTC(
+        host.uid,
+        currentUid,
+        currentHandle || '시청자',
+        (remoteStream) => {
+          if (remoteVideoRef.current) {
+            remoteVideoRef.current.srcObject = remoteStream;
+            remoteVideoRef.current.play().catch(() => {});
+          }
+        },
+        (status) => {
+          setWatchStatus(status);
+        }
+      );
+      stopWatchRef.current = cleanup;
+    } catch {
+      setWatchStatus('error');
+    }
+  };
+
+  // Always release camera, broadcast, and viewer peer on unmount
   useEffect(() => {
     return () => {
       if (document.pictureInPictureElement) {
         document.exitPictureInPicture().catch(() => {});
       }
+      stopWatching();
       stopCamera();
     };
   }, []);
@@ -128,13 +293,16 @@ export default function LiveCamPanel({
 
   // Close CSS fullscreen on ESC
   useEffect(() => {
-    if (!fullscreen) return undefined;
+    if (!fullscreen && !remoteFullscreen) return undefined;
     const onKey = (e) => {
-      if (e.key === 'Escape') setFullscreen(false);
+      if (e.key === 'Escape') {
+        setFullscreen(false);
+        setRemoteFullscreen(false);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [fullscreen]);
+  }, [fullscreen, remoteFullscreen]);
 
   const handleToggleFacing = () => {
     const next = facingMode === 'user' ? 'environment' : 'user';
@@ -172,15 +340,34 @@ export default function LiveCamPanel({
         : '00:00';
   const goalPct = Math.min(100, Math.round((totalMinutes / (dailyGoalMinutes || 600)) * 100));
 
+  const otherActiveCams = activeCams.filter((c) => c.uid !== currentUid);
+
   return (
     <section className="livecam-wrap" aria-label="라이브캠 공부방">
+      {/* My Live Cam Card */}
       <div className="card">
         <div className="card-header" style={{ flexWrap: 'wrap', gap: 10 }}>
           <div className="card-title-group">
             <Video size={18} style={{ color: 'var(--accent-text)' }} />
-            <span className="section-label">LIVE CAM · 나만의 스터디 캠</span>
+            <span className="section-label">LIVE CAM · 내 스터디 캠</span>
+            {broadcasting && (
+              <span className="livecam-live-chip">
+                <Radio size={12} />
+                공개 중 · 시청 {viewerCount}명
+              </span>
+            )}
           </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {camOn && (
+              <button
+                type="button"
+                className={broadcasting ? 'btn-danger' : 'btn-secondary'}
+                onClick={() => (broadcasting ? stopBroadcast() : startBroadcast())}
+              >
+                <Radio size={14} />
+                {broadcasting ? '공개 중지' : '다른 사람에게 공개'}
+              </button>
+            )}
             {camOn ? (
               <button type="button" className="btn-danger" onClick={stopCamera}>
                 <VideoOff size={14} />
@@ -208,10 +395,7 @@ export default function LiveCamPanel({
         )}
 
         {/* Camera Stage */}
-        <div
-          ref={stageRef}
-          className={`livecam-stage ${fullscreen ? 'is-fullscreen' : ''} ${camOn ? 'is-on' : ''}`}
-        >
+        <div className={`livecam-stage ${fullscreen ? 'is-fullscreen' : ''} ${camOn ? 'is-on' : ''}`}>
           <video
             ref={videoRef}
             autoPlay
@@ -230,11 +414,11 @@ export default function LiveCamPanel({
               <div className="livecam-placeholder-icon">
                 <Video size={30} />
               </div>
-              <strong>라이브캠을 켜고 집중 공부해 보세요</strong>
-              <p className="section-sub" style={{ margin: 0, maxWidth: 340 }}>
-                Study With Me처럼 내 공부 모습을 띄워두면 집중력이 오래 유지돼요.
+              <strong>라이브캠을 켜고 함께 공부해 보세요</strong>
+              <p className="section-sub" style={{ margin: 0, maxWidth: 360 }}>
+                카메라를 켠 뒤 <strong>[다른 사람에게 공개]</strong>를 눌러야만 다른 사용자에게 보입니다.
                 <br />
-                영상은 서버에 저장·전송되지 않고 내 화면에만 보입니다.
+                공개하지 않으면 내 화면에만 보입니다.
               </p>
               <button
                 type="button"
@@ -255,7 +439,7 @@ export default function LiveCamPanel({
               <div className="livecam-hud-top">
                 <div className="livecam-badge">
                   <span className={`livecam-dot ${camOn ? 'on' : ''}`} />
-                  {camOn ? 'LIVE STUDY' : 'STANDBY'}
+                  {broadcasting ? `LIVE · ${viewerCount}명 시청` : camOn ? '나만 보기' : 'STANDBY'}
                 </div>
                 <div className="livecam-badge tabular">
                   오늘 순공 {formatMinutesHHMM(totalMinutes)} ({goalPct}%)
@@ -410,8 +594,155 @@ export default function LiveCamPanel({
 
         <p className="section-sub" style={{ marginTop: 12, marginBottom: 0, display: 'flex', alignItems: 'center', gap: 5 }}>
           <ShieldCheck size={14} style={{ color: 'var(--accent-text)', flexShrink: 0 }} />
-          안심 안내: 라이브캠 영상은 <strong>내 기기에서만</strong> 표시되며 외부 서버로 전송·저장되지 않습니다.
+          <strong>[다른 사람에게 공개]</strong>를 켜기 전까지는 내 화면에만 보이며, 영상은 녹화·저장되지 않습니다. (음성 없음)
         </p>
+      </div>
+
+      {/* Active Remote Viewer Stage */}
+      {watchingHost && (
+        <div className="card" style={{ marginTop: 16 }}>
+          <div className="card-header" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <div className="card-title-group">
+              <Eye size={17} style={{ color: 'var(--accent-text)' }} />
+              <span className="section-label">
+                {watchingHost.publicHandle}님의 라이브캠 시청 중
+              </span>
+              <span className="quote-no">
+                {watchStatus === 'connected'
+                  ? '실시간 연결됨'
+                  : watchStatus === 'connecting'
+                    ? '연결 중...'
+                    : watchStatus === 'ended'
+                      ? '방송 종료됨'
+                      : '연결 대기/끊김'}
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className="tool-pill"
+                onClick={() => setRemoteFullscreen((v) => !v)}
+              >
+                {remoteFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                {remoteFullscreen ? '축소' : '전체화면'}
+              </button>
+              <button type="button" className="btn-danger" onClick={stopWatching}>
+                <X size={14} />
+                시청 종료
+              </button>
+            </div>
+          </div>
+
+          <div className={`livecam-stage ${remoteFullscreen ? 'is-fullscreen' : ''}`}>
+            <video
+              ref={remoteVideoRef}
+              autoPlay
+              playsInline
+              muted
+              className="livecam-video"
+              style={{
+                transform: watchingHost.mirrored ? 'scaleX(-1)' : 'none',
+              }}
+            />
+            <div className="livecam-hud">
+              <div className="livecam-hud-top">
+                <div className="livecam-badge">
+                  <span className={`livecam-dot ${watchStatus === 'connected' ? 'on' : ''}`} />
+                  {watchingHost.publicHandle}
+                </div>
+                <div className="livecam-badge tabular">
+                  <span
+                    className="livecam-subject-dot"
+                    style={{ backgroundColor: watchingHost.subjectColor || '#f29eb6' }}
+                  />
+                  {watchingHost.subjectName || '공부 중'} · {formatMinutesHHMM(watchingHost.todayMinutes || 0)}
+                </div>
+              </div>
+              {remoteFullscreen && (
+                <div className="livecam-hud-bottom" style={{ justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="livecam-hud-btn"
+                    onClick={() => setRemoteFullscreen(false)}
+                  >
+                    <Minimize2 size={16} />
+                    닫기
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* List of Other Users Currently Broadcasting */}
+      <div className="card" style={{ marginTop: 16 }}>
+        <div className="card-header">
+          <div className="card-title-group">
+            <Users size={17} style={{ color: 'var(--accent-text)' }} />
+            <span className="section-label">
+              지금 공개 중인 라이브캠 ({otherActiveCams.length}명)
+            </span>
+          </div>
+        </div>
+
+        {!isLoggedIn ? (
+          <div className="empty-hint" style={{ padding: 20 }}>
+            다른 사용자의 라이브캠을 보려면 로그인해 주세요.
+            <div style={{ marginTop: 10 }}>
+              <button type="button" className="btn-primary" onClick={onOpenAuth}>
+                로그인 / 회원가입
+              </button>
+            </div>
+          </div>
+        ) : camListError ? (
+          <div className="alert-box error">
+            라이브캠 목록 권한이 아직 켜지지 않았습니다. Firebase 콘솔 → Firestore Database → 규칙(Rules)에 최신 `liveCams` 규칙을 게시해 주세요.
+          </div>
+        ) : otherActiveCams.length === 0 ? (
+          <div className="empty-hint" style={{ padding: 20 }}>
+            지금 공개 중인 다른 사용자의 라이브캠이 없습니다.
+            <br />
+            내 카메라를 켜고 <strong>[다른 사람에게 공개]</strong>를 눌러 첫 방송을 시작해 보세요!
+          </div>
+        ) : (
+          <div className="livecam-list-grid">
+            {otherActiveCams.map((cam) => {
+              const isWatching = watchingHost?.uid === cam.uid;
+              return (
+                <div key={cam.uid} className={`livecam-user-card ${isWatching ? 'active' : ''}`}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                    <span className="ranking-avatar" style={{ width: 38, height: 38, fontSize: 15, flexShrink: 0 }}>
+                      {(cam.publicHandle || '?').slice(0, 1).toUpperCase()}
+                    </span>
+                    <div style={{ minWidth: 0 }}>
+                      <strong style={{ fontSize: 14, display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {cam.publicHandle || '사용자'}
+                      </strong>
+                      <div className="section-sub" style={{ fontSize: 11.5, display: 'flex', alignItems: 'center', gap: 5 }}>
+                        <span
+                          className="livecam-subject-dot"
+                          style={{ backgroundColor: cam.subjectColor || '#f29eb6' }}
+                        />
+                        <span>{cam.subjectName || '공부 중'}</span>
+                        <span>·</span>
+                        <span className="tabular">{formatMinutesHHMM(cam.todayMinutes || 0)}</span>
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className={isWatching ? 'btn-secondary' : 'btn-primary'}
+                    onClick={() => (isWatching ? stopWatching() : handleWatchCam(cam))}
+                  >
+                    <Eye size={14} />
+                    {isWatching ? '종료' : '시청하기'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </section>
   );
