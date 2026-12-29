@@ -25,6 +25,7 @@ import {
   orderBy,
   limit,
   onSnapshot,
+  runTransaction,
   serverTimestamp,
 } from 'firebase/firestore';
 
@@ -711,6 +712,188 @@ export async function deleteFeedback(feedbackId) {
   const services = getFirebaseServices();
   if (!services || !feedbackId) return;
   await deleteDoc(doc(services.db, 'feedbacks', feedbackId));
+}
+
+/* ---------- 4자리 고유번호 파일 공유함 (PDF 리더 / 다운로드) ---------- */
+
+const SHARED_FILE_MAX_BYTES = 5 * 1024 * 1024; // 5MB
+const SHARED_CHUNK_CHARS = 600000; // safely below Firestore 1MB document limit
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('파일을 읽지 못했습니다.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function generateRandom4DigitCode() {
+  return String(Math.floor(Math.random() * 10000)).padStart(4, '0');
+}
+
+export async function uploadSharedFile({ uploaderUid, uploaderHandle, file, onProgress }) {
+  const services = getFirebaseServices();
+  if (!services || !uploaderUid) throw new Error('로그인이 필요합니다.');
+  if (!file) throw new Error('업로드할 파일을 선택해 주세요.');
+  if (file.size > SHARED_FILE_MAX_BYTES) {
+    throw new Error('무료 서버에서는 5MB 이하 파일만 업로드할 수 있습니다.');
+  }
+
+  const base64 = await readFileAsBase64(file);
+  const chunks = [];
+  for (let i = 0; i < base64.length; i += SHARED_CHUNK_CHARS) {
+    chunks.push(base64.slice(i, i + SHARED_CHUNK_CHARS));
+  }
+  if (chunks.length === 0) chunks.push('');
+
+  const fileName = String(file.name || '공유파일').slice(0, 120);
+  const mimeType = String(file.type || (fileName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream'));
+
+  // Atomically reserve a random 4-digit code guaranteed not to collide
+  let assignedCode = null;
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    const candidate = generateRandom4DigitCode();
+    const docRef = doc(services.db, 'sharedFiles', candidate);
+    try {
+      const reserved = await runTransaction(services.db, async (tx) => {
+        const snap = await tx.get(docRef);
+        if (snap.exists()) return false;
+        tx.set(docRef, {
+          code: candidate,
+          fileName,
+          mimeType,
+          size: file.size,
+          chunkCount: chunks.length,
+          uploaderUid,
+          uploaderHandle: String(uploaderHandle || '사용자').slice(0, 30),
+          status: 'uploading',
+          createdAt: Date.now(),
+          serverCreatedAt: serverTimestamp(),
+        });
+        return true;
+      });
+      if (reserved) {
+        assignedCode = candidate;
+        break;
+      }
+    } catch (err) {
+      if (attempt === 24) throw err;
+    }
+  }
+
+  if (!assignedCode) {
+    throw new Error('사용 가능한 4자리 고유번호를 배정하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+  }
+
+  try {
+    for (let i = 0; i < chunks.length; i += 1) {
+      const chunkRef = doc(services.db, 'sharedFiles', assignedCode, 'chunks', String(i).padStart(4, '0'));
+      await setDoc(chunkRef, {
+        index: i,
+        data: chunks[i],
+      });
+      if (onProgress) onProgress(i + 1, chunks.length);
+    }
+
+    await updateDoc(doc(services.db, 'sharedFiles', assignedCode), {
+      status: 'ready',
+      updatedAt: Date.now(),
+    });
+  } catch (err) {
+    // Cleanup partial upload on failure
+    await deleteSharedFile(assignedCode).catch(() => {});
+    throw err;
+  }
+
+  return {
+    code: assignedCode,
+    fileName,
+    mimeType,
+    size: file.size,
+    chunkCount: chunks.length,
+  };
+}
+
+export async function fetchSharedFileByCode(rawCode) {
+  const services = getFirebaseServices();
+  if (!services) throw new Error('Firebase가 연결되지 않았습니다.');
+  const code = String(rawCode || '').trim();
+  if (!/^\d{4}$/.test(code)) {
+    throw new Error('숫자 4자리 고유번호를 정확히 입력해 주세요. (예: 0427)');
+  }
+
+  const metaRef = doc(services.db, 'sharedFiles', code);
+  const metaSnap = await getDoc(metaRef);
+  if (!metaSnap.exists()) {
+    throw new Error(`고유번호 [${code}]에 해당하는 파일을 찾을 수 없습니다.`);
+  }
+  const meta = metaSnap.data();
+  if (meta.status === 'uploading') {
+    throw new Error('아직 업로드가 진행 중인 파일입니다. 잠시 후 다시 시도해 주세요.');
+  }
+
+  const chunksSnap = await getDocs(collection(services.db, 'sharedFiles', code, 'chunks'));
+  const ordered = chunksSnap.docs
+    .map((d) => d.data())
+    .sort((a, b) => (a.index || 0) - (b.index || 0));
+
+  const base64 = ordered.map((c) => c.data || '').join('');
+  const mimeType = meta.mimeType || 'application/octet-stream';
+  const dataUrl = `data:${mimeType};base64,${base64}`;
+
+  // Convert to Blob for fast native PDF reader iframe & reliable download
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: mimeType });
+
+  return {
+    code,
+    fileName: meta.fileName || '공유파일',
+    mimeType,
+    size: meta.size || bytes.length,
+    uploaderHandle: meta.uploaderHandle || '사용자',
+    uploaderUid: meta.uploaderUid || '',
+    createdAt: meta.createdAt || 0,
+    dataUrl,
+    blob,
+  };
+}
+
+export function subscribeMySharedFiles(uid, onData, onError) {
+  const services = getFirebaseServices();
+  if (!services || !uid) return () => {};
+  const q = query(collection(services.db, 'sharedFiles'), where('uploaderUid', '==', uid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({ code: d.id, ...d.data() }))
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      onData(list);
+    },
+    (err) => {
+      if (onError) onError(err);
+    }
+  );
+}
+
+export async function deleteSharedFile(code) {
+  const services = getFirebaseServices();
+  if (!services || !code) return;
+  const chunksRef = collection(services.db, 'sharedFiles', code, 'chunks');
+  const snap = await getDocs(chunksRef).catch(() => null);
+  if (snap) {
+    await Promise.all(snap.docs.map((d) => deleteDoc(d.ref).catch(() => {})));
+  }
+  await deleteDoc(doc(services.db, 'sharedFiles', code));
 }
 
 export function translateFirebaseAuthError(err) {
