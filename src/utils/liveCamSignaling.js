@@ -15,6 +15,8 @@ const ICE_SERVERS = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ],
 };
 
@@ -32,21 +34,22 @@ export async function publishLiveCamPresence(hostUid, info) {
   const services = getFirebaseServices();
   if (!services || !hostUid) return;
   const ref = doc(services.db, 'liveCams', hostUid);
-  await setDoc(
-    ref,
-    {
-      uid: hostUid,
-      publicHandle: String(info.publicHandle || '사용자').slice(0, 30),
-      subjectName: String(info.subjectName || '공부 중').slice(0, 30),
-      subjectColor: String(info.subjectColor || '#f29eb6'),
-      todayMinutes: Number(info.todayMinutes) || 0,
-      mirrored: Boolean(info.mirrored),
-      active: true,
-      updatedAt: Date.now(),
-      serverUpdatedAt: serverTimestamp(),
-    },
-    { merge: true }
-  );
+  const payload = {
+    uid: hostUid,
+    publicHandle: String(info.publicHandle || '사용자').slice(0, 30),
+    subjectName: String(info.subjectName || '공부 중').slice(0, 30),
+    subjectColor: String(info.subjectColor || '#f29eb6'),
+    todayMinutes: Number(info.todayMinutes) || 0,
+    mirrored: Boolean(info.mirrored),
+    active: true,
+    updatedAt: Date.now(),
+    serverUpdatedAt: serverTimestamp(),
+  };
+  if (typeof info.snapshot === 'string') {
+    payload.snapshot = info.snapshot;
+    payload.snapshotAt = Date.now();
+  }
+  await setDoc(ref, payload, { merge: true });
 }
 
 export async function clearLiveCamPresence(hostUid) {
@@ -91,14 +94,15 @@ export function subscribeActiveLiveCams(onData, onError) {
 
 /**
  * Broadcaster side: listens for incoming viewer docs and establishes a
- * send-only WebRTC video connection per viewer.
+ * send-only WebRTC video connection per viewer (with ICE candidate queuing
+ * and sessionId tracking so re-connections always work).
  */
 export function startHostWebRTC(hostUid, stream, onViewerCountChange) {
   const services = getFirebaseServices();
   if (!services || !hostUid || !stream) return () => {};
   const db = services.db;
 
-  const peers = new Map(); // viewerUid -> { pc, unsubDoc, unsubAnswerCands }
+  const peers = new Map(); // viewerUid -> { sessionId, pc, unsubDoc, unsubAnswerCands }
   const viewersCol = collection(db, 'liveCams', hostUid, 'viewers');
 
   const cleanupPeer = (viewerUid) => {
@@ -127,9 +131,18 @@ export function startHostWebRTC(hostUid, stream, onViewerCountChange) {
 
     snap.docs.forEach(async (vDoc) => {
       const viewerUid = vDoc.id;
-      if (peers.has(viewerUid)) return;
       const data = vDoc.data() || {};
-      // Only initiate offer for fresh viewer requests without an offer yet
+      const sessionId = String(data.sessionId || data.createdAt || '');
+
+      const existing = peers.get(viewerUid);
+      if (existing) {
+        // Same session already handled
+        if (existing.sessionId === sessionId) return;
+        // Viewer reconnected with a brand-new sessionId: tear down old peer
+        cleanupPeer(viewerUid);
+      }
+
+      // Skip docs that already have an offer for this session (e.g. page reload)
       if (data.offer) return;
 
       const pc = new RTCPeerConnection(ICE_SERVERS);
@@ -137,9 +150,23 @@ export function startHostWebRTC(hostUid, stream, onViewerCountChange) {
       const offerCandidatesCol = collection(db, 'liveCams', hostUid, 'viewers', viewerUid, 'offerCandidates');
       const answerCandidatesCol = collection(db, 'liveCams', hostUid, 'viewers', viewerUid, 'answerCandidates');
 
-      const entry = { pc, unsubDoc: null, unsubAnswerCands: null };
+      const pendingIce = [];
+      let remoteDescSet = false;
+
+      const entry = { sessionId, pc, unsubDoc: null, unsubAnswerCands: null };
       peers.set(viewerUid, entry);
       if (onViewerCountChange) onViewerCountChange(peers.size);
+
+      const flushPendingIce = async () => {
+        while (pendingIce.length > 0) {
+          const cand = pendingIce.shift();
+          try {
+            await pc.addIceCandidate(new RTCIceCandidate(cand));
+          } catch {
+            // ignore stale candidate
+          }
+        }
+      };
 
       // Add only video tracks (no audio)
       stream.getVideoTracks().forEach((track) => {
@@ -159,28 +186,42 @@ export function startHostWebRTC(hostUid, stream, onViewerCountChange) {
       };
 
       // Listen for viewer's SDP answer
-      entry.unsubDoc = onSnapshot(viewerRef, (docSnap) => {
+      entry.unsubDoc = onSnapshot(viewerRef, async (docSnap) => {
         if (!docSnap.exists()) {
           cleanupPeer(viewerUid);
           return;
         }
         const vData = docSnap.data();
-        if (vData?.answer && !pc.currentRemoteDescription) {
-          pc.setRemoteDescription(new RTCSessionDescription(vData.answer)).catch(() => {});
+        if (vData?.sessionId && String(vData.sessionId) !== sessionId) return;
+        if (vData?.answer && !remoteDescSet) {
+          remoteDescSet = true;
+          try {
+            await pc.setRemoteDescription(new RTCSessionDescription(vData.answer));
+            await flushPendingIce();
+          } catch {
+            remoteDescSet = false;
+          }
         }
       });
 
-      // Listen for viewer's ICE candidates
+      // Listen for viewer's ICE candidates (queued until remoteDesc is set!)
       entry.unsubAnswerCands = onSnapshot(answerCandidatesCol, (candSnap) => {
         candSnap.docChanges().forEach((change) => {
           if (change.type === 'added') {
-            pc.addIceCandidate(new RTCIceCandidate(change.doc.data())).catch(() => {});
+            const cand = change.doc.data();
+            if (remoteDescSet) {
+              pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+            } else {
+              pendingIce.push(cand);
+            }
           }
         });
       });
 
       try {
-        const offer = await pc.createOffer();
+        // Clear any leftover offer candidates from an older session
+        await clearSubcollection(db, ['liveCams', hostUid, 'viewers', viewerUid, 'offerCandidates']);
+        const offer = await pc.createOffer({ offerToReceiveAudio: false, offerToReceiveVideo: false });
         await pc.setLocalDescription(offer);
         await updateDoc(viewerRef, {
           offer: { type: offer.type, sdp: offer.sdp },
@@ -201,8 +242,8 @@ export function startHostWebRTC(hostUid, stream, onViewerCountChange) {
 }
 
 /**
- * Viewer side: creates a viewer request under the host's liveCam doc and
- * receives the broadcaster's live video stream via WebRTC.
+ * Viewer side: creates a viewer request with a unique sessionId under the host's
+ * liveCam doc and receives the broadcaster's live video stream via WebRTC.
  */
 export async function watchHostWebRTC(hostUid, viewerUid, viewerHandle, onRemoteStream, onStatus) {
   const services = getFirebaseServices();
@@ -214,48 +255,72 @@ export async function watchHostWebRTC(hostUid, viewerUid, viewerHandle, onRemote
   const offerCandidatesCol = collection(db, 'liveCams', hostUid, 'viewers', viewerUid, 'offerCandidates');
   const answerCandidatesCol = collection(db, 'liveCams', hostUid, 'viewers', viewerUid, 'answerCandidates');
 
-  // Clear stale request if reconnecting
+  const sessionId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+  // Clear stale candidates before starting fresh session
   await clearSubcollection(db, ['liveCams', hostUid, 'viewers', viewerUid, 'offerCandidates']);
   await clearSubcollection(db, ['liveCams', hostUid, 'viewers', viewerUid, 'answerCandidates']);
 
   const pc = new RTCPeerConnection(ICE_SERVERS);
-  const remoteStream = new MediaStream();
+  // Explicitly request receive-only video transceiver (fixes Safari/iPadOS)
+  try {
+    pc.addTransceiver('video', { direction: 'recvonly' });
+  } catch {
+    // ignore on older browsers
+  }
+
+  const pendingIce = [];
+  let remoteDescSet = false;
   let stopped = false;
 
-  pc.ontrack = (event) => {
-    if (event.streams && event.streams[0]) {
-      event.streams[0].getTracks().forEach((track) => {
-        if (!remoteStream.getTracks().some((t) => t.id === track.id)) {
-          remoteStream.addTrack(track);
-        }
-      });
-    } else if (event.track) {
-      remoteStream.addTrack(event.track);
+  const flushPendingIce = async () => {
+    while (pendingIce.length > 0) {
+      const cand = pendingIce.shift();
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(cand));
+      } catch {
+        // ignore stale candidate
+      }
     }
-    if (onRemoteStream) onRemoteStream(remoteStream);
+  };
+
+  pc.ontrack = (event) => {
+    if (stopped) return;
+    // Always pass a fresh MediaStream instance so React/Safari reliably re-binds srcObject
+    const nextStream = event.streams && event.streams[0]
+      ? new MediaStream(event.streams[0].getVideoTracks())
+      : new MediaStream([event.track]);
+    if (onRemoteStream) onRemoteStream(nextStream);
     if (onStatus) onStatus('connected');
   };
 
   pc.onicecandidate = (event) => {
-    if (event.candidate) {
+    if (event.candidate && !stopped) {
       addDoc(answerCandidatesCol, event.candidate.toJSON()).catch(() => {});
     }
   };
 
-  pc.onconnectionstatechange = () => {
+  const updateState = () => {
     if (stopped) return;
-    if (pc.connectionState === 'connected') {
+    const state = pc.connectionState || pc.iceConnectionState;
+    if (state === 'connected' || state === 'completed') {
       if (onStatus) onStatus('connected');
-    } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-      if (onStatus) onStatus('disconnected');
+    } else if (state === 'failed' || state === 'disconnected') {
+      if (onStatus) onStatus('fallback');
     }
   };
 
+  pc.onconnectionstatechange = updateState;
+  pc.oniceconnectionstatechange = updateState;
+
   if (onStatus) onStatus('connecting');
 
+  // Remove old doc first so host's onSnapshot reliably sees a clean fresh request
+  await deleteDoc(viewerRef).catch(() => {});
   await setDoc(viewerRef, {
     viewerUid,
     viewerHandle: String(viewerHandle || '시청자').slice(0, 30),
+    sessionId,
     createdAt: Date.now(),
   });
 
@@ -267,10 +332,13 @@ export async function watchHostWebRTC(hostUid, viewerUid, viewerHandle, onRemote
       return;
     }
     const data = snap.data();
+    if (data?.sessionId && String(data.sessionId) !== sessionId) return;
     if (data?.offer && !answered) {
       answered = true;
       try {
         await pc.setRemoteDescription(new RTCSessionDescription(data.offer));
+        remoteDescSet = true;
+        await flushPendingIce();
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
         await updateDoc(viewerRef, {
@@ -278,7 +346,7 @@ export async function watchHostWebRTC(hostUid, viewerUid, viewerHandle, onRemote
           answeredAt: Date.now(),
         });
       } catch {
-        if (onStatus) onStatus('error');
+        if (onStatus) onStatus('fallback');
       }
     }
   });
@@ -287,7 +355,12 @@ export async function watchHostWebRTC(hostUid, viewerUid, viewerHandle, onRemote
     if (stopped) return;
     candSnap.docChanges().forEach((change) => {
       if (change.type === 'added') {
-        pc.addIceCandidate(new RTCIceCandidate(change.doc.data())).catch(() => {});
+        const cand = change.doc.data();
+        if (remoteDescSet) {
+          pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+        } else {
+          pendingIce.push(cand);
+        }
       }
     });
   });
@@ -305,4 +378,25 @@ export async function watchHostWebRTC(hostUid, viewerUid, viewerHandle, onRemote
     await clearSubcollection(db, ['liveCams', hostUid, 'viewers', viewerUid, 'answerCandidates']);
     await deleteDoc(viewerRef).catch(() => {});
   };
+}
+
+/**
+ * Capture a lightweight JPEG snapshot (~8-15KB) from a video element as an
+ * automatic fallback when strict Wi-Fi/LTE NAT blocks P2P WebRTC video.
+ */
+export function captureVideoSnapshot(videoEl, maxWidth = 360, quality = 0.5) {
+  if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight) return '';
+  try {
+    const ratio = Math.min(1, maxWidth / videoEl.videoWidth);
+    const width = Math.max(1, Math.round(videoEl.videoWidth * ratio));
+    const height = Math.max(1, Math.round(videoEl.videoHeight * ratio));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(videoEl, 0, 0, width, height);
+    return canvas.toDataURL('image/jpeg', quality);
+  } catch {
+    return '';
+  }
 }

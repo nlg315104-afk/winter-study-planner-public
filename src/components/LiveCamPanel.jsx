@@ -25,6 +25,7 @@ import {
   subscribeActiveLiveCams,
   startHostWebRTC,
   watchHostWebRTC,
+  captureVideoSnapshot,
 } from '../utils/liveCamSignaling.js';
 
 const FILTER_PRESETS = [
@@ -76,8 +77,21 @@ export default function LiveCamPanel({
 
   // Watching another user state
   const [watchingHost, setWatchingHost] = useState(null); // { uid, publicHandle, subjectName, subjectColor, todayMinutes, mirrored }
-  const [watchStatus, setWatchStatus] = useState('idle'); // 'idle' | 'connecting' | 'connected' | 'disconnected' | 'ended' | 'error'
+  const [remoteStream, setRemoteStream] = useState(null);
+  const [watchStatus, setWatchStatus] = useState('idle'); // 'idle' | 'connecting' | 'connected' | 'fallback' | 'ended' | 'error'
   const [remoteFullscreen, setRemoteFullscreen] = useState(false);
+
+  // Bind remoteStream to remote <video> whenever either changes (fixes Safari/React blank screen)
+  useEffect(() => {
+    const vid = remoteVideoRef.current;
+    if (!vid) return;
+    if (remoteStream) {
+      vid.srcObject = remoteStream;
+      vid.play().catch(() => {});
+    } else {
+      vid.srcObject = null;
+    }
+  }, [remoteStream, watchingHost]);
 
   const stopBroadcast = () => {
     if (heartbeatRef.current) {
@@ -103,6 +117,7 @@ export default function LiveCamPanel({
     if (remoteVideoRef.current) {
       remoteVideoRef.current.srcObject = null;
     }
+    setRemoteStream(null);
     setWatchingHost(null);
     setWatchStatus('idle');
     setRemoteFullscreen(false);
@@ -173,12 +188,14 @@ export default function LiveCamPanel({
     }
     setErrorMsg('');
     try {
+      const initialSnap = captureVideoSnapshot(videoRef.current, 360, 0.5);
       await publishLiveCamPresence(currentUid, {
         publicHandle: currentHandle,
         subjectName: activeSubject?.name || '공부 중',
         subjectColor: activeSubject?.color || '#f29eb6',
         todayMinutes: totalMinutes,
         mirrored,
+        snapshot: initialSnap || undefined,
       });
 
       if (stopHostRef.current) stopHostRef.current();
@@ -188,14 +205,16 @@ export default function LiveCamPanel({
 
       if (heartbeatRef.current) clearInterval(heartbeatRef.current);
       heartbeatRef.current = setInterval(() => {
+        const snap = captureVideoSnapshot(videoRef.current, 360, 0.48);
         publishLiveCamPresence(currentUid, {
           publicHandle: currentHandle,
           subjectName: activeSubject?.name || '공부 중',
           subjectColor: activeSubject?.color || '#f29eb6',
           todayMinutes: totalMinutes,
           mirrored,
+          snapshot: snap || undefined,
         }).catch(() => {});
-      }, 30000);
+      }, 4000);
 
       setBroadcasting(true);
     } catch (err) {
@@ -250,11 +269,8 @@ export default function LiveCamPanel({
         host.uid,
         currentUid,
         currentHandle || '시청자',
-        (remoteStream) => {
-          if (remoteVideoRef.current) {
-            remoteVideoRef.current.srcObject = remoteStream;
-            remoteVideoRef.current.play().catch(() => {});
-          }
+        (stream) => {
+          setRemoteStream(stream);
         },
         (status) => {
           setWatchStatus(status);
@@ -262,7 +278,7 @@ export default function LiveCamPanel({
       );
       stopWatchRef.current = cleanup;
     } catch {
-      setWatchStatus('error');
+      setWatchStatus('fallback');
     }
   };
 
@@ -599,81 +615,124 @@ export default function LiveCamPanel({
       </div>
 
       {/* Active Remote Viewer Stage */}
-      {watchingHost && (
-        <div className="card" style={{ marginTop: 16 }}>
-          <div className="card-header" style={{ flexWrap: 'wrap', gap: 8 }}>
-            <div className="card-title-group">
-              <Eye size={17} style={{ color: 'var(--accent-text)' }} />
-              <span className="section-label">
-                {watchingHost.publicHandle}님의 라이브캠 시청 중
-              </span>
-              <span className="quote-no">
-                {watchStatus === 'connected'
-                  ? '실시간 연결됨'
-                  : watchStatus === 'connecting'
-                    ? '연결 중...'
-                    : watchStatus === 'ended'
-                      ? '방송 종료됨'
-                      : '연결 대기/끊김'}
-              </span>
-            </div>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <button
-                type="button"
-                className="tool-pill"
-                onClick={() => setRemoteFullscreen((v) => !v)}
-              >
-                {remoteFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-                {remoteFullscreen ? '축소' : '전체화면'}
-              </button>
-              <button type="button" className="btn-danger" onClick={stopWatching}>
-                <X size={14} />
-                시청 종료
-              </button>
-            </div>
-          </div>
-
-          <div className={`livecam-stage ${remoteFullscreen ? 'is-fullscreen' : ''}`}>
-            <video
-              ref={remoteVideoRef}
-              autoPlay
-              playsInline
-              muted
-              className="livecam-video"
-              style={{
-                transform: watchingHost.mirrored ? 'scaleX(-1)' : 'none',
-              }}
-            />
-            <div className="livecam-hud">
-              <div className="livecam-hud-top">
-                <div className="livecam-badge">
-                  <span className={`livecam-dot ${watchStatus === 'connected' ? 'on' : ''}`} />
-                  {watchingHost.publicHandle}
-                </div>
-                <div className="livecam-badge tabular">
-                  <span
-                    className="livecam-subject-dot"
-                    style={{ backgroundColor: watchingHost.subjectColor || '#f29eb6' }}
-                  />
-                  {watchingHost.subjectName || '공부 중'} · {formatMinutesHHMM(watchingHost.todayMinutes || 0)}
-                </div>
+      {watchingHost && (() => {
+        const liveHost = activeCams.find((c) => c.uid === watchingHost.uid) || watchingHost;
+        const showSnapshot = (!remoteStream || watchStatus !== 'connected') && Boolean(liveHost.snapshot);
+        return (
+          <div className="card" style={{ marginTop: 16 }}>
+            <div className="card-header" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <div className="card-title-group">
+                <Eye size={17} style={{ color: 'var(--accent-text)' }} />
+                <span className="section-label">
+                  {liveHost.publicHandle}님의 라이브캠 시청 중
+                </span>
+                <span className="quote-no">
+                  {watchStatus === 'connected' && remoteStream
+                    ? '실시간 영상'
+                    : showSnapshot
+                      ? '실시간 화면(자동 전환)'
+                      : watchStatus === 'connecting'
+                        ? '연결 중...'
+                        : watchStatus === 'ended'
+                          ? '방송 종료됨'
+                          : '연결 대기'}
+                </span>
               </div>
-              {remoteFullscreen && (
-                <div className="livecam-hud-bottom" style={{ justifyContent: 'flex-end' }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {watchStatus !== 'connected' && watchStatus !== 'ended' && (
                   <button
                     type="button"
-                    className="livecam-hud-btn"
-                    onClick={() => setRemoteFullscreen(false)}
+                    className="tool-pill"
+                    onClick={() => handleWatchCam(liveHost)}
                   >
-                    <Minimize2 size={16} />
-                    닫기
+                    <RefreshCw size={13} />
+                    다시 연결
                   </button>
+                )}
+                <button
+                  type="button"
+                  className="tool-pill"
+                  onClick={() => setRemoteFullscreen((v) => !v)}
+                >
+                  {remoteFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                  {remoteFullscreen ? '축소' : '전체화면'}
+                </button>
+                <button type="button" className="btn-danger" onClick={stopWatching}>
+                  <X size={14} />
+                  시청 종료
+                </button>
+              </div>
+            </div>
+
+            <div className={`livecam-stage ${remoteFullscreen ? 'is-fullscreen' : ''}`}>
+              <video
+                ref={remoteVideoRef}
+                autoPlay
+                playsInline
+                muted
+                className="livecam-video"
+                style={{
+                  transform: liveHost.mirrored ? 'scaleX(-1)' : 'none',
+                  display: watchStatus === 'connected' && remoteStream ? 'block' : 'none',
+                }}
+              />
+              {showSnapshot && (
+                <img
+                  src={liveHost.snapshot}
+                  alt={`${liveHost.publicHandle}님의 라이브캠`}
+                  className="livecam-video"
+                  style={{
+                    transform: liveHost.mirrored ? 'scaleX(-1)' : 'none',
+                    objectFit: 'cover',
+                  }}
+                />
+              )}
+              {!showSnapshot && !(watchStatus === 'connected' && remoteStream) && (
+                <div className="livecam-placeholder">
+                  <div className="livecam-placeholder-icon">
+                    <Video size={28} />
+                  </div>
+                  <strong>
+                    {watchStatus === 'ended'
+                      ? '방송이 종료되었습니다'
+                      : `${liveHost.publicHandle}님의 화면에 연결 중...`}
+                  </strong>
+                  <span className="section-sub">
+                    잠시만 기다려 주세요. 네트워크 환경에 따라 자동으로 화면을 불러옵니다.
+                  </span>
                 </div>
               )}
+              <div className="livecam-hud">
+                <div className="livecam-hud-top">
+                  <div className="livecam-badge">
+                    <span className={`livecam-dot ${watchStatus === 'connected' || showSnapshot ? 'on' : ''}`} />
+                    {liveHost.publicHandle}
+                  </div>
+                  <div className="livecam-badge tabular">
+                    <span
+                      className="livecam-subject-dot"
+                      style={{ backgroundColor: liveHost.subjectColor || '#f29eb6' }}
+                    />
+                    {liveHost.subjectName || '공부 중'} · {formatMinutesHHMM(liveHost.todayMinutes || 0)}
+                  </div>
+                </div>
+                {remoteFullscreen && (
+                  <div className="livecam-hud-bottom" style={{ justifyContent: 'flex-end' }}>
+                    <button
+                      type="button"
+                      className="livecam-hud-btn"
+                      onClick={() => setRemoteFullscreen(false)}
+                    >
+                      <Minimize2 size={16} />
+                      닫기
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* List of Other Users Currently Broadcasting */}
       <div className="card" style={{ marginTop: 16 }}>
